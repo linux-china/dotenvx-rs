@@ -90,12 +90,49 @@ pub fn find_env_file_path(dir: &Path, env_file_name: &str) -> Option<PathBuf> {
 /// File name of the private keys file next to the env files.
 pub const KEYS_FILE_NAME: &str = ".env.keys";
 
+/// Profile part of a key name: upper case, and every character other than `A-Z`, `0-9` and `_`
+/// replaced by `_`, so `dev-us` gives `DEV_US` and `dev.local` gives `DEV_LOCAL` (review §1.2).
+/// The key name is then valid in `.env.keys` (dotenvy rejects `-`) and as a shell variable.
+pub fn normalize_profile_name(profile_name: &str) -> String {
+    profile_name
+        .to_uppercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// `{prefix}` or `{prefix}_{PROFILE}` with the profile normalized by [`normalize_profile_name`].
+pub fn profile_key_name(prefix: &str, profile_name: &Option<String>) -> String {
+    match profile_name {
+        Some(name) => format!("{prefix}_{}", normalize_profile_name(name)),
+        None => prefix.to_string(),
+    }
+}
+
+/// The key name written before profile names were normalized (`DOTENV_PRIVATE_KEY_DEV.LOCAL`),
+/// `None` if it is the same as the current name. Still read, so existing files keep working.
+pub fn legacy_profile_key_name(prefix: &str, profile_name: &Option<String>) -> Option<String> {
+    let name = profile_name.as_ref()?;
+    let legacy = format!("{prefix}_{}", name.to_uppercase());
+    (legacy != profile_key_name(prefix, profile_name)).then_some(legacy)
+}
+
 /// Name of the private key for the profile: `DOTENV_PRIVATE_KEY` or `DOTENV_PRIVATE_KEY_{PROFILE}`.
 pub fn get_private_key_name(profile_name: &Option<String>) -> String {
-    match profile_name {
-        Some(name) => format!("DOTENV_PRIVATE_KEY_{}", name.to_uppercase()),
-        None => "DOTENV_PRIVATE_KEY".to_string(),
-    }
+    profile_key_name("DOTENV_PRIVATE_KEY", profile_name)
+}
+
+/// Names to look the private key up by: the current name first, then the legacy one if it differs.
+pub fn private_key_names(profile_name: &Option<String>) -> Vec<String> {
+    let mut names = vec![get_private_key_name(profile_name)];
+    names.extend(legacy_profile_key_name("DOTENV_PRIVATE_KEY", profile_name));
+    names
 }
 
 /// Strip the optional `{...}` suffix of a private key value.
@@ -158,13 +195,19 @@ pub fn dotenv_keys_files_for_env_file(
 }
 
 /// Value of `key_name` in a `.env.keys` file. A missing or unreadable file yields `None`,
-/// so the lookup goes on with the next source.
+/// so the lookup goes on with the next source. A line that does not parse is skipped, never
+/// hides the keys after it (review §1.2).
 pub fn read_private_key_from_keys_file(keys_file: &Path, key_name: &str) -> Option<String> {
-    dotenvy::from_path_iter(keys_file)
-        .ok()?
-        .map_while(Result::ok)
-        .find(|(key, _)| key == key_name)
-        .map(|(_, value)| value.trim().trim_matches('"').to_owned())
+    let mut entries = dotenvy::from_path_iter(keys_file).ok()?;
+    entries.find_map(|entry| match entry {
+        Ok((key, value)) if key == key_name => {
+            Some(Some(value.trim().trim_matches('"').to_owned()))
+        }
+        Ok(_) => None,
+        // an I/O error would repeat forever: stop reading
+        Err(dotenvy::Error::Io(_)) => Some(None),
+        Err(_) => None,
+    })?
 }
 
 /// The global key store `$DOTENVX_DIR/.env.keys.json` (default `$HOME/.dotenvx/.env.keys.json`).
@@ -245,9 +288,12 @@ pub fn find_private_key(
     env_file: Option<&Path>,
 ) -> Result<String, String> {
     let env_key_name = get_private_key_name(profile_name);
+    let key_names = private_key_names(profile_name);
     let mut candidates: Vec<String> = Vec::new();
-    if let Ok(private_key) = env::var(&env_key_name) {
-        candidates.push(private_key);
+    for key_name in &key_names {
+        if let Ok(private_key) = env::var(key_name) {
+            candidates.push(private_key);
+        }
     }
     let keys_files = match env_file {
         Some(env_file) => dotenv_keys_files_for_env_file(env_file, profile_name),
@@ -256,8 +302,10 @@ pub fn find_private_key(
             .collect(),
     };
     for keys_file in keys_files {
-        if let Some(private_key) = read_private_key_from_keys_file(&keys_file, &env_key_name) {
-            candidates.push(private_key);
+        for key_name in &key_names {
+            if let Some(private_key) = read_private_key_from_keys_file(&keys_file, key_name) {
+                candidates.push(private_key);
+            }
         }
     }
     let Some(public_key) = public_key else {
@@ -394,5 +442,84 @@ mod tests {
         let mid = encoded.len() / 2;
         let wrapped = format!("{}\n  {}\r\n", &encoded[..mid], &encoded[mid..]);
         assert_eq!(decode_base64_lenient(&wrapped).unwrap(), raw);
+    }
+
+    #[test]
+    fn test_profile_key_names_are_normalized() {
+        assert_eq!(normalize_profile_name("dev-us"), "DEV_US");
+        assert_eq!(normalize_profile_name("dev.local"), "DEV_LOCAL");
+        assert_eq!(normalize_profile_name("g_default"), "G_DEFAULT");
+        assert_eq!(normalize_profile_name("prod2"), "PROD2");
+        assert_eq!(
+            get_private_key_name(&Some("dev-us".into())),
+            "DOTENV_PRIVATE_KEY_DEV_US"
+        );
+        assert_eq!(
+            private_key_names(&Some("dev.local".into())),
+            vec![
+                "DOTENV_PRIVATE_KEY_DEV_LOCAL".to_string(),
+                "DOTENV_PRIVATE_KEY_DEV.LOCAL".to_string()
+            ]
+        );
+        // nothing to fall back to when the name needs no normalization
+        assert_eq!(
+            private_key_names(&Some("prod".into())),
+            vec!["DOTENV_PRIVATE_KEY_PROD".to_string()]
+        );
+        assert_eq!(
+            private_key_names(&None),
+            vec!["DOTENV_PRIVATE_KEY".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_read_private_key_skips_bad_lines() {
+        let dir = env::temp_dir().join(format!("dotenvx_common_bad_line_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys_file = dir.join(KEYS_FILE_NAME);
+        // `DEV-US` is rejected by dotenvy: the keys after it must still be found (review §1.2)
+        std::fs::write(
+            &keys_file,
+            "# comment\nDOTENV_PRIVATE_KEY_DEV-US=\"k1\"\nDOTENV_PRIVATE_KEY=\"k2\"\nDOTENV_PRIVATE_KEY_DEV.LOCAL=\"k3\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_private_key_from_keys_file(&keys_file, "DOTENV_PRIVATE_KEY").as_deref(),
+            Some("k2")
+        );
+        assert_eq!(
+            read_private_key_from_keys_file(&keys_file, "DOTENV_PRIVATE_KEY_DEV.LOCAL").as_deref(),
+            Some("k3")
+        );
+        assert_eq!(
+            read_private_key_from_keys_file(&keys_file, "DOTENV_PRIVATE_KEY_PROD"),
+            None
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_find_private_key_by_legacy_name() {
+        let (sk, pk) = ecies::utils::generate_keypair();
+        let sk_hex = hex::encode(sk.serialize());
+        let pk_hex = hex::encode(pk.serialize_compressed());
+        let dir = env::temp_dir().join(format!("dotenvx_common_legacy_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `.local` makes the legacy name differ, the unique part keeps env vars from matching
+        let profile = Some(format!("t{}.local", uuid::Uuid::now_v7().simple()));
+        let legacy_name = private_key_names(&profile).pop().unwrap();
+        assert!(legacy_name.ends_with(".LOCAL"));
+        let env_file = dir.join(format!(".env.{}", profile.as_ref().unwrap()));
+        std::fs::write(&env_file, "A=1\n").unwrap();
+        std::fs::write(
+            dir.join(KEYS_FILE_NAME),
+            format!("{legacy_name}=\"{sk_hex}\"\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            find_private_key(Some(&pk_hex), &profile, Some(&env_file)).unwrap(),
+            sk_hex
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

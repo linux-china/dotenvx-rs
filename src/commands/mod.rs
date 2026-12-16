@@ -7,7 +7,8 @@ use colored_json::to_colored_json_auto;
 use csv::WriterBuilder;
 use dotenvx_rs::common::{
     KEYS_FILE_NAME, find_env_file_path, get_dotenv_keys_file_path, get_profile_name_from_file,
-    is_global_profile, trim_private_key,
+    is_global_profile, legacy_profile_key_name, private_key_names, profile_key_name,
+    trim_private_key,
 };
 use java_properties::PropertiesIter;
 use serde_json::json;
@@ -297,7 +298,7 @@ pub fn get_private_key(
 fn lookup_private_key(
     profile_name: &Option<String>,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let env_key_name = get_private_key_name(profile_name);
+    let key_names = private_key_names(profile_name);
     let dotenv_keys_file_path = get_dotenv_keys_file_path(profile_name);
     let key_entries = if let Some(file_path) = &dotenv_keys_file_path
         && file_path.exists()
@@ -307,13 +308,17 @@ fn lookup_private_key(
         HashMap::new()
     };
     // same order as get_private_key_for_public_key: environment variable first, then .env.keys
-    if let Ok(private_key) = env::var(&env_key_name) {
-        return Ok(Some(trim_private_key(private_key)));
+    for key_name in &key_names {
+        if let Ok(private_key) = env::var(key_name) {
+            return Ok(Some(trim_private_key(private_key)));
+        }
     }
-    if let Some(private_key) = key_entries.get(&env_key_name) {
-        return Ok(Some(trim_private_key(
-            private_key.trim_matches('"').to_owned(),
-        )));
+    for key_name in &key_names {
+        if let Some(private_key) = key_entries.get(key_name) {
+            return Ok(Some(trim_private_key(
+                private_key.trim_matches('"').to_owned(),
+            )));
+        }
     }
     Ok(None)
 }
@@ -339,12 +344,26 @@ pub fn get_or_create_private_key(
         Some(path) if is_global_profile(profile_name) || is_in_current_dir(&path) => path,
         _ => PathBuf::from(KEYS_FILE_NAME),
     };
+    // keep the old content, so a key that cannot be read back is not left in `.env.keys`
+    let previous_content = fs::read(&file_path).ok();
     write_private_key_to_file(&file_path, &env_key_name, &key_pair, false)?;
     // make sure the new private key is persisted, otherwise values encrypted with it can never be decrypted
-    match lookup_private_key(profile_name)? {
-        Some(saved_key) if saved_key == private_key_hex => Ok(saved_key),
+    match lookup_private_key(profile_name) {
+        Ok(Some(saved_key)) if saved_key == private_key_hex => Ok(saved_key),
         _ => {
-            Err(format!("Failed to save new private key {env_key_name} to {KEYS_FILE_NAME}").into())
+            // roll back the line just written: a line that does not parse breaks the file (review §1.2)
+            let rollback = match &previous_content {
+                Some(content) => write_private_file(&file_path, content),
+                None => fs::remove_file(&file_path),
+            };
+            let rollback_note = match rollback {
+                Ok(()) => format!("{} restored", file_path.display()),
+                Err(e) => format!("failed to restore {}: {e}", file_path.display()),
+            };
+            Err(format!(
+                "Failed to save new private key {env_key_name} to {KEYS_FILE_NAME} ({rollback_note})"
+            )
+            .into())
         }
     }
 }
@@ -397,10 +416,12 @@ fn read_public_key_from_file(env_file: &str) -> Result<Option<String>, Box<dyn s
     }
     let entries = read_dotenv_file(path)?;
     let clean = |v: &String| v.trim().trim_matches('"').to_owned();
-    if let Some(value) = entries.get(&get_public_key_name_for_file(env_file)) {
-        let value = clean(value);
-        if !value.is_empty() {
-            return Ok(Some(value));
+    for name in public_key_names_for_file(env_file) {
+        if let Some(value) = entries.get(&name) {
+            let value = clean(value);
+            if !value.is_empty() {
+                return Ok(Some(value));
+            }
         }
     }
     let mut public_keys: Vec<String> = entries
@@ -444,11 +465,15 @@ fn declared_public_key(
     } else {
         HashMap::new()
     };
-    // read from env file
-    if let Some(val) = entries.get(&env_key_name) {
-        let val = val.trim().trim_matches('"');
-        if !val.is_empty() {
-            return Ok(Some(val.to_owned()));
+    // read from env file, the legacy name (`DOTENV_PUBLIC_KEY_DEV.LOCAL`) included
+    let key_names = std::iter::once(env_key_name.clone())
+        .chain(legacy_profile_key_name("DOTENV_PUBLIC_KEY", profile_name));
+    for key_name in key_names {
+        if let Some(val) = entries.get(&key_name) {
+            let val = val.trim().trim_matches('"');
+            if !val.is_empty() {
+                return Ok(Some(val.to_owned()));
+            }
         }
     }
     // read from environment variables
@@ -517,14 +542,7 @@ pub fn create_env_file<P: AsRef<Path>>(
     name: &Option<String>,
 ) {
     let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
-    let profile_name = get_profile_name_from_file(file_name);
-    let mut env_pub_key_name = get_public_key_name(&profile_name);
-    if file_name.ends_with(".properties") {
-        env_pub_key_name = env_pub_key_name
-            .to_lowercase()
-            .replace('_', ".")
-            .to_string();
-    }
+    let env_pub_key_name = get_public_key_name_for_file(file_name);
     let header_text = if file_name.ends_with(".properties") && env_file.as_ref().exists() {
         let mut app_name: Option<String> = name.clone();
         let mut app_group: Option<String> = group.clone();
@@ -545,7 +563,7 @@ pub fn create_env_file<P: AsRef<Path>>(
     };
     if env_file.as_ref().exists() {
         let file_content = fs::read_to_string(&env_file).unwrap();
-        if !content_has_key(&file_content, &env_pub_key_name) {
+        if !content_has_public_key_for_file(&file_content, file_name) {
             let file_content = format!("{}\n{}", header_text.trim(), file_content);
             write_env_file(&env_file, file_content.as_bytes()).unwrap();
             println!(
@@ -580,7 +598,7 @@ pub fn create_env_file<P: AsRef<Path>>(
 pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &str) {
     let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
     if (file_name.ends_with(".properties") || file_name.starts_with(".env"))
-        && !content_has_key(content, &get_public_key_name_for_file(file_name))
+        && !content_has_public_key_for_file(content, file_name)
     {
         let header = construct_env_file_header(
             &get_public_key_name_for_file(file_name),
@@ -895,7 +913,12 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
         return Ok(());
     } else {
         let env_file_content = fs::read_to_string(&env_file).unwrap();
-        let existing_public_key = get_key_value_in_content(&env_file_content, &env_pub_key_name);
+        // a key under the legacy name (`DOTENV_PUBLIC_KEY_DEV.LOCAL`) is updated and renamed in place
+        let existing_key_name = public_key_names_for_file(file_name)
+            .into_iter()
+            .find(|name| get_key_value_in_content(&env_file_content, name).is_some())
+            .unwrap_or_else(|| env_pub_key_name.clone());
+        let existing_public_key = get_key_value_in_content(&env_file_content, &existing_key_name);
         if existing_public_key.is_none() {
             let file_content = format!("{}\n{}", header_text.trim(), env_file_content);
             write_env_file(&env_file, file_content.as_bytes())?;
@@ -904,7 +927,7 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
             // update existing public key
             let mut new_content = String::new();
             for line in env_file_content.lines() {
-                if line_has_key(line, &env_pub_key_name) {
+                if line_has_key(line, &existing_key_name) {
                     new_content.push_str(&format!("{env_pub_key_name}=\"{public_key}\"\n"));
                 } else {
                     new_content.push_str(line);
@@ -1120,12 +1143,15 @@ pub fn get_env_file_arg(command_matches: &ArgMatches, profile: &Option<String>) 
     dotenv_file
 }
 
+/// `DOTENV_PUBLIC_KEY` or `DOTENV_PUBLIC_KEY_{PROFILE}`, the profile normalized by
+/// [`normalize_profile_name`](dotenvx_rs::common::normalize_profile_name).
 pub fn get_public_key_name(profile_name: &Option<String>) -> String {
-    if let Some(name) = profile_name {
-        format!("DOTENV_PUBLIC_KEY_{}", name.to_uppercase())
-    } else {
-        "DOTENV_PUBLIC_KEY".to_string()
-    }
+    profile_key_name("DOTENV_PUBLIC_KEY", profile_name)
+}
+
+/// `.properties` files spell key names as `dotenv.public.key.prod`.
+fn properties_key_name(key_name: &str) -> String {
+    key_name.to_lowercase().replace('_', ".")
 }
 
 pub fn is_public_key_name(key: &str) -> bool {
@@ -1137,24 +1163,36 @@ pub fn is_public_key_included(file_content: &str) -> bool {
 }
 
 pub fn get_public_key_name_for_file(env_file: &str) -> String {
-    let public_key_name = if let Some(name) = get_profile_name_from_file(env_file) {
-        format!("DOTENV_PUBLIC_KEY_{}", name.to_uppercase())
-    } else {
-        "DOTENV_PUBLIC_KEY".to_string()
-    };
+    let public_key_name = get_public_key_name(&get_profile_name_from_file(env_file));
     if env_file.ends_with(".properties") {
-        public_key_name.to_lowercase().replace('_', ".")
+        properties_key_name(&public_key_name)
     } else {
         public_key_name
     }
 }
 
-pub fn get_private_key_name_for_file(env_file: &str) -> String {
-    if let Some(name) = get_profile_name_from_file(env_file) {
-        format!("DOTENV_PRIVATE_KEY_{}", name.to_uppercase())
-    } else {
-        "DOTENV_PRIVATE_KEY".to_string()
+/// Names the file's own public key may be declared under: the current name first, then the
+/// name written before profile names were normalized (`DOTENV_PUBLIC_KEY_DEV.LOCAL`, review §1.2).
+pub fn public_key_names_for_file(env_file: &str) -> Vec<String> {
+    let mut names = vec![get_public_key_name_for_file(env_file)];
+    if !env_file.ends_with(".properties")
+        && let Some(legacy) =
+            legacy_profile_key_name("DOTENV_PUBLIC_KEY", &get_profile_name_from_file(env_file))
+    {
+        names.push(legacy);
     }
+    names
+}
+
+/// Whether `content` declares the file's own public key, under its current or legacy name.
+pub fn content_has_public_key_for_file(content: &str, env_file: &str) -> bool {
+    public_key_names_for_file(env_file)
+        .iter()
+        .any(|name| content_has_key(content, name))
+}
+
+pub fn get_private_key_name_for_file(env_file: &str) -> String {
+    get_private_key_name(&get_profile_name_from_file(env_file))
 }
 
 pub fn adjust_env_key(key: &str, env_file: &str) -> String {
@@ -2067,6 +2105,40 @@ mod tests {
             get_private_key_name_for_file("application-prod.properties"),
             "DOTENV_PRIVATE_KEY_PROD"
         );
+
+        // profile names are normalized: `-` and `.` become `_` (review §1.2)
+        assert_eq!(
+            get_public_key_name_for_file(".env.dev-us"),
+            "DOTENV_PUBLIC_KEY_DEV_US"
+        );
+        assert_eq!(
+            get_private_key_name_for_file("sub/.env.dev-us"),
+            "DOTENV_PRIVATE_KEY_DEV_US"
+        );
+        assert_eq!(
+            get_private_key_name_for_file(".env.dev.local"),
+            "DOTENV_PRIVATE_KEY_DEV_LOCAL"
+        );
+        assert_eq!(
+            public_key_names_for_file(".env.dev.local"),
+            vec![
+                "DOTENV_PUBLIC_KEY_DEV_LOCAL".to_string(),
+                "DOTENV_PUBLIC_KEY_DEV.LOCAL".to_string()
+            ]
+        );
+        assert_eq!(
+            public_key_names_for_file(".env.prod"),
+            vec!["DOTENV_PUBLIC_KEY_PROD".to_string()]
+        );
+        // a file written before the normalization keeps its public key header
+        assert!(content_has_public_key_for_file(
+            "DOTENV_PUBLIC_KEY_DEV.LOCAL=\"02ab\"\nA=1\n",
+            ".env.dev.local"
+        ));
+        assert!(!content_has_public_key_for_file(
+            "DOTENV_PUBLIC_KEY=\"02ab\"\nA=1\n",
+            ".env.dev.local"
+        ));
     }
 
     #[test]

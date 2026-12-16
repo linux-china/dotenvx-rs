@@ -3,9 +3,9 @@ use crate::commands::model::EnvFile;
 use crate::commands::{
     compile_key_patterns, dotenv_double_quote, entry_line_count, get_env_file_arg, get_private_key,
     get_private_key_for_file, get_private_key_for_public_key, get_public_key_from_text_file,
-    get_public_key_name_for_file, is_encrypted_value_text, is_public_key_name, is_remote_env_file,
-    properties_escape, read_content_from_dotenv_url, resign_env_file_if_signed, split_assignment,
-    std_output,
+    is_encrypted_value_text, is_public_key_name, is_remote_env_file, properties_escape,
+    public_key_names_for_file, read_content_from_dotenv_url, resign_env_file_if_signed,
+    split_assignment, std_output,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -295,10 +295,11 @@ fn private_key_for_remote(
     let file_name = env_file_name(env_file);
     let profile_name = get_profile_name_from_file(&file_name);
     let clean = |v: &String| v.trim().trim_matches('"').to_owned();
-    let mut public_key = items
-        .get(&get_public_key_name_for_file(&file_name))
+    let mut public_key = public_key_names_for_file(&file_name)
+        .iter()
+        .filter_map(|name| items.get(name))
         .map(clean)
-        .filter(|v| !v.is_empty());
+        .find(|v| !v.is_empty());
     if public_key.is_none() {
         let mut keys: Vec<String> = items
             .iter()

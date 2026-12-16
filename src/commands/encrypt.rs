@@ -1,7 +1,7 @@
 use crate::commands::crypt_util::encrypt_env_item;
 use crate::commands::model::sign_and_update_env_file_content;
 use crate::commands::{
-    KeyPatterns, compile_key_patterns, construct_env_file_header, content_has_key,
+    KeyPatterns, compile_key_patterns, construct_env_file_header, content_has_public_key_for_file,
     entry_line_count, get_env_file_arg, get_or_create_public_key_for_file,
     get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text,
     is_public_key_name, is_sensitive_key, split_assignment, update_env_file,
@@ -79,7 +79,7 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         // use the exact public key name for this file, the same check as `update_env_file`, see review #4:
         // a `DOTENV_PUBLIC_KEY_PROD` entry in `.env` must not count as `.env`'s own `DOTENV_PUBLIC_KEY`
         let public_key_name = get_public_key_name_for_file(&env_file);
-        let new_file_content = if content_has_key(&file_content, &public_key_name) {
+        let new_file_content = if content_has_public_key_for_file(&file_content, &env_file) {
             new_lines.join("\n")
         } else {
             // add the public key header to the env file if it does not exist

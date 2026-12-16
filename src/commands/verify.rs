@@ -1,7 +1,7 @@
 use crate::commands::crypt_util::verify_signature;
 use crate::commands::model::{get_signature, remove_signature};
 use crate::commands::{
-    get_env_file_arg, get_public_key_name_for_file, is_public_key_included, read_dotenv_file,
+    get_env_file_arg, is_public_key_included, public_key_names_for_file, read_dotenv_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -16,9 +16,12 @@ pub fn verify_command(command_matches: &ArgMatches, profile: &Option<String>) {
         }
         if let Some(signature) = get_signature(&file_content) {
             // resolve the public key name by the file name, not by the CLI `-p` profile, see review #7
-            let public_key_name = get_public_key_name_for_file(&env_file);
             let entries = read_dotenv_file(env_file_path).unwrap();
-            if let Some(public_key) = entries.get(&public_key_name) {
+            // the legacy name (`DOTENV_PUBLIC_KEY_DEV.LOCAL`) is accepted too, review §1.2
+            let public_key = public_key_names_for_file(&env_file)
+                .iter()
+                .find_map(|name| entries.get(name));
+            if let Some(public_key) = public_key {
                 let message = remove_signature(&file_content);
                 if let Ok(is_valid) = verify_signature(public_key, &message, &signature) {
                     if is_valid {
