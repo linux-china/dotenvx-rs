@@ -24,8 +24,17 @@ pub fn get_dotenvx_home() -> PathBuf {
     dirs::home_dir().unwrap().join(".dotenvx")
 }
 
+/// Profile name from the first of `NODE_ENV`, `RUN_ENV`, `APP_ENV`, `SPRING_PROFILES_ACTIVE`,
+/// `MISE_ENV`, `STELA_ENV` and `SECRETSPEC_PROFILE` that names one.
+///
+/// A comma-separated value (`dev,prod`) gives its first non-blank item, trimmed; a variable with
+/// no such item (`""`, `" "`, `","`) is skipped, so `.env.` is never asked for (review §2.2).
 pub fn get_profile_name_from_env() -> Option<String> {
-    let env_vars = [
+    profile_name_from_env_lookup(|name| env::var(name).ok())
+}
+
+fn profile_name_from_env_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    const ENV_VARS: [&str; 7] = [
         "NODE_ENV",
         "RUN_ENV",
         "APP_ENV",
@@ -34,18 +43,14 @@ pub fn get_profile_name_from_env() -> Option<String> {
         "STELA_ENV",
         "SECRETSPEC_PROFILE",
     ];
-    for var in env_vars.iter() {
-        if let Ok(value) = env::var(var) {
-            if !value.is_empty() {
-                return if value.contains(',') {
-                    Some(value.split(',').next().unwrap().to_string())
-                } else {
-                    Some(value)
-                }
-            }
-        }
-    }
-    None
+    ENV_VARS.iter().find_map(|var| {
+        let value = lookup(var)?;
+        value
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// File names that start with `.env.` but are not env files of a profile (review §3.5).
@@ -355,6 +360,48 @@ pub fn find_private_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_profile_name_from_env_lookup() {
+        let cases: [(&str, Option<&str>); 9] = [
+            ("dev", Some("dev")),
+            ("dev,prod", Some("dev")),
+            (",dev", Some("dev")),
+            ("dev, prod", Some("dev")),
+            (" dev", Some("dev")),
+            (" , prod ", Some("prod")),
+            (" ", None),
+            (",", None),
+            ("", None),
+        ];
+        for (value, expected) in cases {
+            let only_spring =
+                |name: &str| (name == "SPRING_PROFILES_ACTIVE").then(|| value.to_string());
+            assert_eq!(
+                profile_name_from_env_lookup(only_spring).as_deref(),
+                expected,
+                "SPRING_PROFILES_ACTIVE={value:?}"
+            );
+            // a blank value falls through to the next variable
+            let with_later = |name: &str| match name {
+                "SPRING_PROFILES_ACTIVE" => Some(value.to_string()),
+                "MISE_ENV" => Some("test".to_string()),
+                _ => None,
+            };
+            assert_eq!(
+                profile_name_from_env_lookup(with_later).as_deref(),
+                Some(expected.unwrap_or("test")),
+                "SPRING_PROFILES_ACTIVE={value:?}, MISE_ENV=test"
+            );
+        }
+        // earlier variables win
+        let both = |name: &str| match name {
+            "NODE_ENV" => Some("node".to_string()),
+            "SPRING_PROFILES_ACTIVE" => Some("spring".to_string()),
+            _ => None,
+        };
+        assert_eq!(profile_name_from_env_lookup(both).as_deref(), Some("node"));
+    }
 
     #[test]
     fn test_find_private_key_in_key_store_json() {
