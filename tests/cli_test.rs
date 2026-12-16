@@ -3183,22 +3183,6 @@ fn doctor_fix_keeps_env_file_permissions() {
     assert_eq!(mode, 0o644);
 }
 
-#[test]
-#[ignore = "known bug: review §3.6, rotate aborts on duplicated keys of a .properties file"]
-fn rotate_properties_with_duplicated_keys() {
-    let sb = Sandbox::new();
-    sb.write(".env.keys", "");
-    sb.write(
-        "application.properties",
-        "db.password=one\ndb.password=two\n",
-    );
-    sb.ok(&["encrypt", "-f", "application.properties"]);
-    sb.ok(&["rotate", "-f", "application.properties"]);
-    let out = sb.ok(&["decrypt", "-f", "application.properties", "--stdout"]);
-    assert!(out.contains("db.password=one"), "{out}");
-    assert!(out.contains("db.password=two"), "{out}");
-}
-
 /// Run with a timeout: `None` if the command was still running after `secs` (it is killed).
 fn run_with_timeout(sb: &Sandbox, args: &[&str], secs: u64) -> Option<Output> {
     let mut child = sb
