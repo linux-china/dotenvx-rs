@@ -19,7 +19,7 @@ path = "src/main.rs"
 [dependencies]
 ## core and encryption
 dotenvy = "0.15.7"
-ecies = { version = "0.2.16", default-features = false, features = ["std", "aes-rust"] }
+ecies = { version = "0.3.0", default-features = false, features = ["std", "aes-rust"] }
 k256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "critical-section", "ecdsa", "ecdsa-core"] }
 sha2 = "0.11"
 aes-gcm = "0.11.1"
@@ -51,7 +51,7 @@ colored_json = "5"
 dotenv-linter = { version = "4.0", default-features = false }
 dotenv-analyzer = "0.1"
 # misc
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
 regex = "1.13"
 anyhow = "1.0"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "json", "platform-verifier"] }
