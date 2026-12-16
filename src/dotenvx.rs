@@ -192,16 +192,32 @@ pub fn from_filename_override<P: AsRef<Path>>(filename: P) -> dotenvy::Result<Pa
     Ok(path)
 }
 
-/// Decrypted entries of `filename`, searched from the current directory up to the root
-/// directory like `dotenvy::from_filename_iter`; the keys are looked up for the file found.
+/// Decrypted entries of `filename`, without touching the process environment.
+///
+/// Like `dotenvy::from_filename_iter`, `filename` is searched from the current directory up to
+/// the root directory, and a missing file is an `Io(NotFound)` error. The file found is then
+/// read with [`from_path_iter`], so its public key, its profile and the `.env.keys` next to (or
+/// above) **that** file are used, not the ones of the current directory (review §2.5).
+///
+/// **Not** like [`from_filename`]/[`from_filename_override`], which load into the environment
+/// and use the path as is: only this iterator searches parent directories, for compatibility
+/// with dotenvy. Use [`from_path_iter`] to read exactly the given path.
 pub fn from_filename_iter<P: AsRef<Path>>(filename: P) -> dotenvy::Result<Vec<(String, String)>> {
     let dir = env::current_dir().map_err(dotenvy::Error::Io)?;
-    let path = filename
-        .as_ref()
-        .to_str()
-        .and_then(|name| find_env_file_path(&dir, name))
+    let path = find_filename_from(&dir, filename.as_ref())
         .ok_or_else(|| dotenvy::Error::Io(io::Error::from(ErrorKind::NotFound)))?;
-    load_file_entries(&path)
+    from_path_iter(path)
+}
+
+/// The first regular file `filename` from `dir` upward, like dotenvy's `Finder`. An absolute
+/// `filename` is only checked as is; a non UTF-8 name is searched too.
+fn find_filename_from(dir: &Path, filename: &Path) -> Option<PathBuf> {
+    if filename.as_os_str().is_empty() {
+        return None;
+    }
+    dir.ancestors()
+        .map(|dir| dir.join(filename))
+        .find(|candidate| candidate.is_file())
 }
 
 pub fn from_read<R: Read>(reader: R) -> dotenvy::Result<()> {
@@ -681,6 +697,89 @@ mod tests {
         assert_eq!(profile_name_of_path(Path::new("/")), None);
         assert!(from_path_iter("..").is_err());
         assert!(from_filename_iter("..").is_err());
+    }
+
+    /// `.env.{profile}` with an encrypted `SECRET` in `dir`, and the key `private_key_hex` in
+    /// `dir/.env.keys`; returns the env file name
+    fn write_encrypted_profile_file(dir: &Path, pk_hex: &str, private_key_hex: &str) -> String {
+        let profile = format!("t{}", uuid::Uuid::now_v7().simple());
+        let key_name = crate::common::get_private_key_name(&Some(profile.clone()));
+        let file_name = format!(".env.{profile}");
+        let secret = encrypt_dotenvx_item(pk_hex, "hunter2").unwrap();
+        fs::write(
+            dir.join(&file_name),
+            format!(
+                "DOTENV_PUBLIC_KEY_{}={pk_hex}\nSECRET={secret}\n",
+                profile.to_uppercase()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".env.keys"),
+            format!("{key_name}={private_key_hex}\n"),
+        )
+        .unwrap();
+        file_name
+    }
+
+    #[test]
+    fn test_from_filename_iter_in_subdirectory_uses_keys_of_found_file() {
+        // review §2.5: called from a subdirectory, the file found in a parent directory is
+        // decrypted with the `.env.keys` next to it, verified against its public key
+        let (sk, pk) = ecies::utils::generate_keypair();
+        let sk_hex = hex::encode(sk.serialize());
+        let pk_hex = hex::encode(pk.serialize_compressed());
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("a").join("b");
+        fs::create_dir_all(&child).unwrap();
+        let file_name = write_encrypted_profile_file(root.path(), &pk_hex, &sk_hex);
+
+        let path = find_filename_from(&child, Path::new(&file_name)).unwrap();
+        assert_eq!(path, root.path().join(&file_name));
+        let items: HashMap<String, String> = from_path_iter(&path).unwrap().into_iter().collect();
+        assert_eq!(items["SECRET"], "hunter2");
+        assert_eq!(
+            items[&format!("DOTENV_PUBLIC_KEY_{}", file_name[5..].to_uppercase())],
+            pk_hex
+        );
+
+        // an absolute name is used as is, a missing one is not found
+        assert_eq!(
+            find_filename_from(Path::new("/"), &path).as_deref(),
+            Some(path.as_path())
+        );
+        assert_eq!(
+            find_filename_from(&child, Path::new(".env.missing-x")),
+            None
+        );
+        assert_eq!(find_filename_from(&child, Path::new("")), None);
+        // a directory with that name is skipped
+        fs::create_dir(child.join(&file_name)).unwrap();
+        assert_eq!(
+            find_filename_from(&child, Path::new(&file_name)),
+            Some(root.path().join(&file_name))
+        );
+    }
+
+    #[test]
+    fn test_from_filename_iter_verifies_public_key_of_found_file() {
+        // the private key next to the found file must match its public key
+        let (_, pk) = ecies::utils::generate_keypair();
+        let (other_sk, _) = ecies::utils::generate_keypair();
+        let pk_hex = hex::encode(pk.serialize_compressed());
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("sub");
+        fs::create_dir_all(&child).unwrap();
+        let file_name =
+            write_encrypted_profile_file(root.path(), &pk_hex, &hex::encode(other_sk.serialize()));
+
+        let path = find_filename_from(&child, Path::new(&file_name)).unwrap();
+        let err = from_path_iter(&path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("Private key not found for public key {pk_hex}")),
+            "{err}"
+        );
     }
 
     #[test]
