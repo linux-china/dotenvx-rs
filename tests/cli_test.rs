@@ -1303,6 +1303,33 @@ fn rotate_shared_key_backs_up_old_key_and_warns() {
 }
 
 #[test]
+fn rotate_keeps_public_keys_of_other_profiles() {
+    let sb = Sandbox::new();
+    // `.env.test` has no public key of its own, only those of two other profiles (review §3.20)
+    let dev = "02".to_owned() + &"a".repeat(64);
+    let prod = "03".to_owned() + &"b".repeat(64);
+    let content =
+        format!("DOTENV_PUBLIC_KEY_DEV=\"{dev}\"\nDOTENV_PUBLIC_KEY_PROD=\"{prod}\"\nPLAIN=1\n");
+    sb.write(".env.test", &content);
+
+    let output = sb.run(&["rotate", "-f", ".env.test"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let after = sb.read(".env.test");
+    assert_eq!(
+        raw_value(&after, "DOTENV_PUBLIC_KEY_DEV").as_deref(),
+        Some(dev.as_str())
+    );
+    assert_eq!(
+        raw_value(&after, "DOTENV_PUBLIC_KEY_PROD").as_deref(),
+        Some(prod.as_str())
+    );
+    let new_public_key = raw_value(&after, "DOTENV_PUBLIC_KEY_TEST").unwrap();
+    assert_ne!(new_public_key, dev);
+    assert_ne!(new_public_key, prod);
+    assert!(after.ends_with(&content), "{after}");
+}
+
+#[test]
 fn rotate_missing_file_fails() {
     let sb = Sandbox::new();
     let output = sb.run(&["rotate"]);
