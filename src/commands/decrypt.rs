@@ -217,7 +217,7 @@ fn env_file_name(env_file: &str) -> String {
         .to_string()
 }
 
-fn read_env_content(env_file: &str) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) fn read_env_content(env_file: &str) -> Result<String, Box<dyn std::error::Error>> {
     if is_remote_env_file(env_file) {
         read_content_from_dotenv_url(env_file, None)
     } else {
@@ -232,13 +232,15 @@ pub fn decrypt_env_entries(
     decrypt_env_content(env_file, &content)
 }
 
-/// Like [`decrypt_env_entries`], but the entries are in file order (review §3.17):
-/// a duplicated key keeps its first position and its last value.
+/// Like [`decrypt_env_entries`], but of `content` already read from `env_file` (see
+/// [`read_env_content`]), and the entries are in file order (review §3.17): a duplicated key
+/// keeps its first position and its last value. Reading and decrypting are separate steps, so
+/// the caller can tell a read error from a parse or decrypt error (review §3.9).
 pub fn decrypt_env_entries_ordered(
     env_file: &str,
+    content: &str,
 ) -> Result<IndexMap<String, String>, Box<dyn std::error::Error>> {
-    let content = read_env_content(env_file)?;
-    Ok(decrypt_env_content_ordered(env_file, &content)?
+    Ok(decrypt_env_content_ordered(env_file, content)?
         .into_iter()
         .collect())
 }

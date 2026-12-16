@@ -1,6 +1,6 @@
 use crate::commands::crypt_util::{decrypt_env_item, generate_totp_password};
 use crate::commands::decrypt::{
-    decrypt_env_entries_ordered, private_key_for_env_items, read_env_items,
+    decrypt_env_entries_ordered, private_key_for_env_items, read_env_content, read_env_items,
 };
 use crate::commands::{
     adjust_env_key, get_env_file_arg, is_remote_env_file, read_dotenv_file, std_output,
@@ -93,11 +93,21 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
             let totp_password_key = format!("{key_name}_PASSWORD");
             decrypted_entries.insert(totp_password_key, otp_password);
         }
-    } else if let Ok(entries) = decrypt_env_entries_ordered(&env_file) {
-        decrypted_entries = entries;
     } else {
-        eprintln!("Error: Unable to decrypt entries from {env_file}");
-        std::process::exit(1);
+        // say why the entries can't be printed: a missing file, a read error, or a parse or
+        // decrypt error such as a missing private key (review §3.9)
+        if !is_remote_env_file(&env_file) && !std::path::Path::new(&env_file).exists() {
+            eprintln!("Error: the env file '{env_file}' does not exist");
+            std::process::exit(1);
+        }
+        let content = read_env_content(&env_file).unwrap_or_else(|e| {
+            eprintln!("Error: failed to read {env_file}: {e}");
+            std::process::exit(1);
+        });
+        decrypted_entries = decrypt_env_entries_ordered(&env_file, &content).unwrap_or_else(|e| {
+            eprintln!("Error: failed to decrypt {env_file}: {e}");
+            std::process::exit(1);
+        });
     }
     std_output(&decrypted_entries, &Some(format));
 }

@@ -587,6 +587,41 @@ fn get_fails_when_private_key_is_missing() {
 }
 
 #[test]
+fn get_all_entries_reports_why_it_fails() {
+    // review §3.9: a missing file, a parse error and a missing private key are told apart
+    let sb = Sandbox::new();
+    let output = sb.run(&["get"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("does not exist"),
+        "{}",
+        stderr(&output)
+    );
+
+    sb.write(".env", "A=1\nB=\"unterminated\n");
+    let output = sb.run(&["get"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("Error parsing line"),
+        "{}",
+        stderr(&output)
+    );
+
+    fs::remove_file(sb.path(".env")).unwrap();
+    sb.ok(&["init"]);
+    sb.ok(&["set", "API_TOKEN", "s3cr3t"]);
+    fs::remove_dir_all(sb.dotenvx_dir()).unwrap();
+    let output = sb.run(&["get"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("Private key not found"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn get_totp_url_adds_one_time_password() {
     let sb = Sandbox::new();
     sb.ok(&["init"]);
