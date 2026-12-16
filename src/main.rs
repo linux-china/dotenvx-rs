@@ -388,7 +388,11 @@ mod seal_tests {
         std::fs::write(&keys, "DOTENV_PRIVATE_KEY=\"k1\"\n")?;
         seal_env_keys(&keys, &aes, password)?;
         assert!(!keys.exists());
-        assert!(!dir.join(".env.keys.aes.tmp").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
 
         // a new .env.keys created after seal: sealing again keeps the old sealed keys
         std::fs::write(&keys, "DOTENV_PRIVATE_KEY_PROD=\"k2\"\n")?;

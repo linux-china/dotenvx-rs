@@ -144,7 +144,7 @@ pub fn restrict_file_permissions<P: AsRef<Path>>(path: P) {
 }
 
 /// Write a file holding secrets (private keys, decrypted plaintext) without ever exposing it
-/// to other users, atomically: the content goes to a new 0600 `<path>.tmp`, is fsynced and then
+/// to other users, atomically: the content goes to a new 0600 temp file `<path>.<pid>.<random>.tmp`, is fsynced and then
 /// renamed over `path`, so an interruption never leaves an empty or half-written file (see review #7).
 pub fn write_private_file<P: AsRef<Path>>(path: P, bytes: &[u8]) -> io::Result<()> {
     crypt_util::write_file_atomic(path, bytes).map_err(io::Error::other)
