@@ -446,6 +446,66 @@ fn get_all_entries_in_json_shell_and_csv_formats() {
 }
 
 #[test]
+fn get_and_decrypt_print_entries_in_file_order() {
+    // review §3.17: every format prints the entries in file order, not in HashMap order;
+    // a duplicated key keeps its first position and its last value
+    let sb = Sandbox::new();
+    let keys = [
+        "ZULU", "ALPHA", "MIKE", "BRAVO", "YANKEE", "CHARLIE", "XRAY", "DELTA",
+    ];
+    let mut content: String = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| format!("{key}=v{i}\n"))
+        .collect();
+    content.push_str("MIKE=last\n");
+    sb.write(".env", &content);
+    let values: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            if *key == "MIKE" {
+                "last".to_string()
+            } else {
+                format!("v{i}")
+            }
+        })
+        .collect();
+    let in_order = |output: &str, needles: Vec<String>| {
+        let positions: Vec<usize> = needles
+            .iter()
+            .map(|n| {
+                output
+                    .find(n.as_str())
+                    .unwrap_or_else(|| panic!("{n} missing: {output}"))
+            })
+            .collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{output}");
+    };
+    for _ in 0..3 {
+        let raw = sb.ok(&["get", "--format", "raw"]);
+        assert_eq!(raw.lines().collect::<Vec<_>>(), values, "{raw}");
+        let raw = sb.ok(&["decrypt", "--stdout", "--format", "raw"]);
+        assert_eq!(raw.lines().collect::<Vec<_>>(), values, "{raw}");
+        let quoted = || keys.iter().map(|k| format!("\"{k}\"")).collect();
+        in_order(&sb.ok(&["get", "--format", "json"]), quoted());
+        in_order(&sb.ok(&["decrypt", "--dump"]), quoted());
+        let lines = |prefix: &str, sep: &str| {
+            keys.iter()
+                .zip(&values)
+                .map(|(k, v)| format!("{prefix}{k}{sep}{v}"))
+                .collect()
+        };
+        in_order(&sb.ok(&["get", "--format", "csv"]), lines("\n", ","));
+        in_order(
+            &sb.ok(&["get", "--format", "shell"]),
+            lines("export ", "='"),
+        );
+        in_order(&sb.ok(&["get", "--format", "text"]), lines("", "=\""));
+    }
+}
+
+#[test]
 fn get_missing_key_fails() {
     let sb = Sandbox::new();
     sb.ok(&["init"]);

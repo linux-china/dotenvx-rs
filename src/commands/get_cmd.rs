@@ -1,9 +1,12 @@
 use crate::commands::crypt_util::{decrypt_env_item, generate_totp_password};
-use crate::commands::decrypt::{decrypt_env_entries, private_key_for_env_items, read_env_items};
+use crate::commands::decrypt::{
+    decrypt_env_entries_ordered, private_key_for_env_items, read_env_items,
+};
 use crate::commands::{
     adjust_env_key, get_env_file_arg, is_remote_env_file, read_dotenv_file, std_output,
 };
 use clap::ArgMatches;
+use indexmap::IndexMap;
 use std::collections::HashMap;
 
 pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
@@ -15,7 +18,8 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
         .unwrap_or(&default_format);
     let is_env_override = true; // command_matches.get_flag("override");
     // if a key is provided, we read the .env file and print the value of the key
-    let mut decrypted_entries: HashMap<String, String> = HashMap::new();
+    // an IndexMap: `KEY` comes before `KEY_PASSWORD`, all entries in file order (review §3.17)
+    let mut decrypted_entries: IndexMap<String, String> = IndexMap::new();
     if let Some(key_name) = key_arg {
         let key_name = adjust_env_key(key_name, &env_file);
         // `get KEY <value>` decrypts the value from the command line, otherwise read the env file:
@@ -89,7 +93,7 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
             let totp_password_key = format!("{key_name}_PASSWORD");
             decrypted_entries.insert(totp_password_key, otp_password);
         }
-    } else if let Ok(entries) = decrypt_env_entries(&env_file) {
+    } else if let Ok(entries) = decrypt_env_entries_ordered(&env_file) {
         decrypted_entries = entries;
     } else {
         eprintln!("Error: Unable to decrypt entries from {env_file}");

@@ -11,6 +11,7 @@ use crate::commands::{
 use clap::ArgMatches;
 use colored::Colorize;
 use dotenvx_rs::common::get_profile_name_from_file;
+use indexmap::IndexMap;
 use java_properties::PropertiesIter;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -77,7 +78,8 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             std::process::exit(1);
         }
     };
-    let mut entries: HashMap<String, String> = ordered_entries.iter().cloned().collect();
+    // file order, a duplicated key keeps its first position and its last value (review §3.17)
+    let mut entries: IndexMap<String, String> = ordered_entries.iter().cloned().collect();
     let env_keys = command_matches.get_many::<String>("keys");
     let mut hint = format!(".env file({env_file})");
     if let Some(keys) = env_keys {
@@ -217,6 +219,17 @@ pub fn decrypt_env_entries(
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let content = read_env_content(env_file)?;
     decrypt_env_content(env_file, &content)
+}
+
+/// Like [`decrypt_env_entries`], but the entries are in file order (review §3.17):
+/// a duplicated key keeps its first position and its last value.
+pub fn decrypt_env_entries_ordered(
+    env_file: &str,
+) -> Result<IndexMap<String, String>, Box<dyn std::error::Error>> {
+    let content = read_env_content(env_file)?;
+    Ok(decrypt_env_content_ordered(env_file, &content)?
+        .into_iter()
+        .collect())
 }
 
 /// The raw (not decrypted) entries of `env_file`: `encrypted:` values are kept as they are.

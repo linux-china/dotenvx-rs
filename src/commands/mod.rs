@@ -10,8 +10,8 @@ use dotenvx_rs::common::{
     is_global_profile, legacy_profile_key_name, private_key_names, profile_key_name,
     trim_private_key,
 };
+use indexmap::IndexMap;
 use java_properties::PropertiesIter;
-use serde_json::json;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -1710,11 +1710,12 @@ pub fn list_env_files<P: AsRef<Path>>(
         .collect()
 }
 
-pub fn std_output(entries: &HashMap<String, String>, format: &Option<&String>) {
+/// Print `entries` in `format`, in the order of the map: callers keep the file order,
+/// so every format (json included) prints the keys the same way each time (review §3.17).
+pub fn std_output(entries: &IndexMap<String, String>, format: &Option<&String>) {
     if let Some(fmt) = format {
         if *fmt == "json" {
-            let json_value = json!(entries);
-            println!("{}", to_colored_json_auto(&json_value).unwrap());
+            println!("{}", to_colored_json_auto(entries).unwrap());
         } else if *fmt == "shell" {
             for (key, value) in entries {
                 println!("export {key}={}", shell_single_quote(value));
