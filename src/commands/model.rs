@@ -688,7 +688,7 @@ mod tests {
         let env_file = super::EnvFile::from(".env.example").unwrap();
         assert_eq!(
             env_file.get_public_key().as_deref(),
-            Some("039dd52f537a84a560fd18600ff40856f3bfcc103e70f329acc21327622042b195")
+            Some("02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0")
         );
     }
 
@@ -750,21 +750,37 @@ mod tests {
         assert!(resigned.contains("# sign: injected"));
     }
 
+    /// public key declared in the repository's `.env` / `.env.example`
+    const REPO_PUBLIC_KEY: &str =
+        "02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0";
+
+    /// private key `key_name` of the repository's `.env.keys` (a test-only key pair)
+    fn repo_private_key(key_name: &str) -> String {
+        dotenvx_rs::common::read_private_key_from_keys_file(
+            std::path::Path::new(".env.keys"),
+            key_name,
+        )
+        .unwrap_or_else(|| panic!("{key_name} not found in .env.keys"))
+    }
+
+    /// sign the repository's `.env` with the private key of `.env.keys` and verify it with its public key.
+    /// The `# sign:` stored in `.env` is not used: it goes stale whenever `.env` is edited.
     #[test]
-    #[ignore = "depends on the signature in the repository's .env being up to date"]
     fn test_verify_file_signature() {
-        let public_key = "02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0";
+        let private_key = repo_private_key("DOTENV_PRIVATE_KEY");
         let env_file_content = std::fs::read_to_string(".env").unwrap();
-        let signature = super::get_signature(&env_file_content).unwrap();
-        let message = super::remove_signature(&env_file_content);
-        let result = verify_signature(public_key, &message, &signature).unwrap();
+        let signed =
+            super::sign_and_update_env_file_content(&private_key, &env_file_content).unwrap();
+        let signature = super::get_signature(&signed).unwrap();
+        let message = super::remove_signature(&signed);
+        let result = verify_signature(REPO_PUBLIC_KEY, &message, &signature).unwrap();
         assert!(result, "Signature verification failed");
     }
 
     #[test]
     fn test_get_signature() {
-        let public_key = "039dd52f537a84a560fd18600ff40856f3bfcc103e70f329acc21327622042b195";
-        let private_key = "a3d15e4b69c4a942c3813ba6085542ff6db1189378596d2f8a8652c550b7dea6";
+        let public_key = REPO_PUBLIC_KEY;
+        let private_key = &repo_private_key("DOTENV_PRIVATE_KEY_EXAMPLE");
         let content = std::fs::read_to_string(".env.example").unwrap().to_string();
         let signature = if let Some(signature) = super::get_signature(&content) {
             signature

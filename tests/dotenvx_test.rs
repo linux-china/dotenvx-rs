@@ -1,22 +1,25 @@
+use std::collections::HashMap;
 use std::env;
 use totp_rs::{Algorithm, Secret, Totp};
 
+/// the private key of `.env` is read from the repository's `.env.keys` (a test-only key pair)
 #[test]
-#[ignore = "needs the private key of the repository's .env and mutates the process environment"]
 fn test_dotenv_load() {
-    // Load the .env file
-    dotenvx_rs::dotenv().ok();
+    // Load the .env file, overriding a `HELLO` of the developer's shell
+    dotenvx_rs::dotenvx::dotenv_override().unwrap();
     // Check if the environment variable is set
     assert_eq!(env::var("HELLO").unwrap(), "World");
 }
 
+/// the private key of `.env.example` is `DOTENV_PRIVATE_KEY_EXAMPLE` of the repository's `.env.keys`.
+/// The iterator does not touch the process environment, so it can not race with `test_dotenv_load`.
 #[test]
-#[ignore = "needs the private key of .env.example and mutates the process environment"]
 fn test_dotenv_load_example() {
-    // Load the .env.example file
-    dotenvx_rs::from_path(".env.example").ok();
-    // Check if the environment variable is set
-    assert!(!env::var("HELLO").unwrap().starts_with("encrypted:"));
+    let items: HashMap<String, String> = dotenvx_rs::dotenvx::from_path_iter(".env.example")
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(items.get("HELLO").map(String::as_str), Some("World"));
 }
 
 #[test]

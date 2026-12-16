@@ -2226,21 +2226,47 @@ mod tests {
         assert_eq!(mode, 0o600, "file should be owner-only after restriction");
     }
 
+    /// public key declared in the repository's `.env` / `.env.example`, its private key is in the
+    /// repository's `.env.keys` (a test-only key pair)
+    const REPO_PUBLIC_KEY: &str =
+        "02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0";
+
+    /// the repository's `.env.keys` is checked in: the private keys of `.env` and `.env.example`
+    /// are found there and match the declared public keys. No `DOTENV_PRIVATE_KEY*` of this machine is read.
     #[test]
-    #[ignore = "depends on the local .env.keys / DOTENV_PRIVATE_KEY of this machine"]
     fn test_get_private_key() {
-        let private_key = get_private_key(&None).unwrap();
-        assert!(EcKeyPair::from_secret_key(&private_key).is_ok());
+        let no_env = |_: &str| None;
+        for profile_name in [None, Some("example".to_owned())] {
+            let private_key = get_private_key_with_env(&profile_name, &no_env).unwrap();
+            assert_eq!(
+                EcKeyPair::from_secret_key(&private_key)
+                    .unwrap()
+                    .get_pk_hex(),
+                REPO_PUBLIC_KEY,
+                "profile {profile_name:?}"
+            );
+        }
+    }
+
+    /// the private key found for `.env.example` decrypts its encrypted value
+    #[test]
+    fn test_get_private_key_for_file_decrypts() {
+        let private_key = get_private_key_for_file(".env.example").unwrap();
+        let entries = read_dotenv_file(".env.example").unwrap();
+        let encrypted = &entries["HELLO"];
+        assert!(encrypted.starts_with("encrypted:"));
+        assert_eq!(
+            crate::commands::crypt_util::decrypt_env_item(&private_key, encrypted).unwrap(),
+            "World"
+        );
     }
 
     #[test]
     fn test_get_public_key() {
-        // .env.example is checked into the repository
+        // .env and .env.example are checked into the repository
+        assert_eq!(get_public_key(&None).unwrap(), REPO_PUBLIC_KEY);
         let public_key = get_public_key(&Some("example".to_owned())).unwrap();
-        assert_eq!(
-            public_key,
-            "039dd52f537a84a560fd18600ff40856f3bfcc103e70f329acc21327622042b195"
-        );
+        assert_eq!(public_key, REPO_PUBLIC_KEY);
     }
 
     #[test]

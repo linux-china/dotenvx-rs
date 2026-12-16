@@ -394,8 +394,36 @@ mod tests {
         );
     }
 
+    /// public key declared in the repository's `.env` / `.env.example`, its private key is in the
+    /// repository's `.env.keys` (a test-only key pair)
+    const REPO_PUBLIC_KEY: &str =
+        "02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0";
+
+    /// the private key of `env_file` from the repository's `.env.keys`; the process environment and
+    /// the global key store of this machine are not consulted
+    fn repo_private_key(env_file: &str, profile_name: &Option<String>) -> String {
+        let keys_file = Path::new(".env.keys");
+        let key_name = crate::common::get_private_key_name(profile_name);
+        let private_key = crate::common::read_private_key_from_keys_file(keys_file, &key_name)
+            .unwrap_or_else(|| panic!("{key_name} not found in .env.keys"));
+        let entries = from_path_iter_raw(env_file);
+        assert_eq!(
+            crate::common::public_key_of_private_key(&private_key).as_deref(),
+            get_public_key_from_entries(&entries).as_deref(),
+            "{key_name} of .env.keys does not match the public key of {env_file}"
+        );
+        private_key
+    }
+
+    /// entries of `env_file` without decryption
+    fn from_path_iter_raw(env_file: &str) -> Vec<(String, String)> {
+        dotenvy::from_path_iter(env_file)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
     #[test]
-    #[ignore = "needs the private key of the repository's .env and mutates the process environment"]
     fn test_load() {
         unsafe {
             set_var("HELLO", "Jackie");
@@ -439,21 +467,39 @@ mod tests {
 
     #[test]
     fn test_ecies_decrypt() {
-        let encrypted_text = "encrypted:BKG8UgGEmYBNYaW8mlsNh/lTamj882do2g+LcFi1j2MxnM9qCPqDDIvcjs/CJ5Y3bvnDdTVUu28vtq1L0i6hCYeSL5UFHnyv4X87k1bQQ3JlE8zm39k/L+rHO7giGjsWenJ4MHiz";
-        let private_key = get_private_key(&None, &None).unwrap();
-        println!("private_key: {private_key}");
-        let text = decrypt_dotenvx_item(&private_key, encrypted_text).unwrap();
-        assert_eq!(text, "World");
+        for (env_file, profile_name) in
+            [(".env", None), (".env.example", Some("example".to_owned()))]
+        {
+            let private_key = repo_private_key(env_file, &profile_name);
+            let entries: HashMap<String, String> =
+                from_path_iter_raw(env_file).into_iter().collect();
+            let encrypted_text = &entries["HELLO"];
+            assert!(encrypted_text.starts_with("encrypted:"), "{env_file}");
+            let text = decrypt_dotenvx_item(&private_key, encrypted_text).unwrap();
+            assert_eq!(text, "World", "{env_file}");
+        }
     }
 
+    #[test]
+    fn test_encrypt_and_decrypt_with_repo_key() {
+        let private_key = repo_private_key(".env", &None);
+        let encrypted = encrypt_dotenvx_item(REPO_PUBLIC_KEY, "Hello dotenvx").unwrap();
+        assert!(encrypted.starts_with("encrypted:"));
+        assert_eq!(
+            decrypt_dotenvx_item(&private_key, &encrypted).unwrap(),
+            "Hello dotenvx"
+        );
+    }
+
+    /// `from_read_iter` decrypts the repository's `.env` with the key of `.env.keys`;
+    /// the iterator does not touch the process environment, so it can not race with `test_load`
     #[test]
     fn test_load_from_reader() {
         let dotenv_content = fs::read_to_string(".env").unwrap();
         let reader = Cursor::new(dotenv_content.as_bytes());
-        from_read(reader).unwrap();
-        assert_eq!(env::var("HELLO").unwrap(), "World");
-        // Assuming the private key is set correctly in the environment,
-        // The decryption will depend on the actual private key used
+        let items: HashMap<String, String> = from_read_iter(reader).unwrap().into_iter().collect();
+        assert_eq!(items.get("HELLO").map(String::as_str), Some("World"));
+        assert!(items.values().all(|value| !value.starts_with("encrypted:")));
     }
     /// self-contained: generated key pair, the private key is passed via an injected `DOTENV_PRIVATE_KEY`,
     /// the process environment is not touched (review §5.3)
@@ -507,12 +553,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "depends on the repository's .env.keys of this machine"]
     fn test_find_private_key() {
         // the public key declared in the project's .env, its private key lives in .env.keys
-        let public_key = "02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0";
+        let public_key = REPO_PUBLIC_KEY;
         let private_key = get_private_key(&Some(public_key.to_string()), &None)
             .expect("Failed to get a private key");
+        assert_eq!(private_key, repo_private_key(".env", &None));
         assert_eq!(
             crate::common::public_key_of_private_key(&private_key).as_deref(),
             Some(public_key)
