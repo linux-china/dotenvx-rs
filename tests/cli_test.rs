@@ -674,6 +674,43 @@ fn encrypt_plain_env_file_adds_public_key_and_skips_plain_keys() {
     assert_eq!(sb.read(".env"), content);
 }
 
+/// review §2.4: a `.env.keys` merged by hand may hold the same key name more than once; every
+/// value is tried against the public key, whichever line comes first.
+#[test]
+fn duplicate_private_key_names_in_env_keys_try_every_value() {
+    let sb = Sandbox::new();
+    sb.write("other/.env", "API_TOKEN=s3cr3t\n");
+    sb.ok(&["encrypt", "-f", "other/.env"]);
+    let private_key = raw_value(&sb.read("other/.env.keys"), "DOTENV_PRIVATE_KEY").unwrap();
+    let stale_key = "1".repeat(64);
+    // the key pair of the global store must not be what makes it work
+    fs::remove_file(sb.dotenvx_dir().join(".env.keys.json")).ok();
+    for keys in [
+        format!("DOTENV_PRIVATE_KEY=\"{stale_key}\"\nDOTENV_PRIVATE_KEY=\"{private_key}\"\n"),
+        format!("DOTENV_PRIVATE_KEY=\"{private_key}\"\nDOTENV_PRIVATE_KEY=\"{stale_key}\"\n"),
+    ] {
+        sb.write("other/.env.keys", &keys);
+        assert_eq!(
+            sb.ok(&["get", "-f", "other/.env", "API_TOKEN"]).trim(),
+            r#"API_TOKEN="s3cr3t""#
+        );
+        let out = sb.ok(&[
+            "run",
+            "-f",
+            "other/.env",
+            "--",
+            "sh",
+            "-c",
+            "printf %s \"$API_TOKEN\"",
+        ]);
+        assert_eq!(out, "s3cr3t");
+        assert!(
+            sb.ok(&["decrypt", "-f", "other/.env", "--stdout"])
+                .contains("s3cr3t")
+        );
+    }
+}
+
 /// review §2.3: a key pair created for `other/.env` goes to `other/.env.keys`, not to cwd.
 #[test]
 fn encrypt_and_set_other_dir_file_save_private_key_next_to_it() {

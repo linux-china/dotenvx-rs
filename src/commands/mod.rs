@@ -492,12 +492,22 @@ fn lookup_private_key_in(
         if !file_path.is_file() {
             continue;
         }
-        let key_entries = read_dotenv_file(&file_path)?;
+        // a line that does not parse is reported, not skipped: callers generate a new key pair
+        // when nothing is found (review §2.9)
+        read_dotenv_file(&file_path)?;
         for key_name in &key_names {
-            if let Some(private_key) = key_entries.get(key_name) {
-                return Ok(Some(trim_private_key(
-                    private_key.trim_matches('"').to_owned(),
-                )));
+            // same rules as the library: every value of the name is a candidate, the last one
+            // first, and a valid private key wins over one that is not (review §2.4)
+            let candidates: Vec<String> =
+                dotenvx_rs::common::read_private_keys_from_keys_file(&file_path, key_name)
+                    .into_iter()
+                    .map(trim_private_key)
+                    .collect();
+            let valid = candidates
+                .iter()
+                .find(|key| dotenvx_rs::common::public_key_of_private_key(key).is_some());
+            if let Some(private_key) = valid.or(candidates.first()) {
+                return Ok(Some(private_key.clone()));
             }
         }
     }

@@ -227,20 +227,37 @@ pub fn dotenv_keys_files_for_env_file(
     files
 }
 
-/// Value of `key_name` in a `.env.keys` file. A missing or unreadable file yields `None`,
-/// so the lookup goes on with the next source. A line that does not parse is skipped, never
-/// hides the keys after it (review §1.2).
+/// Value of `key_name` in a `.env.keys` file: the last one when the name occurs more than once,
+/// as when the file is loaded (review §2.4). A missing or unreadable file yields `None`, so the
+/// lookup goes on with the next source. A line that does not parse is skipped, never hides the keys
+/// after it (review §1.2).
 pub fn read_private_key_from_keys_file(keys_file: &Path, key_name: &str) -> Option<String> {
-    let mut entries = dotenvy::from_path_iter(keys_file).ok()?;
-    entries.find_map(|entry| match entry {
-        Ok((key, value)) if key == key_name => {
-            Some(Some(value.trim().trim_matches('"').to_owned()))
+    read_private_keys_from_keys_file(keys_file, key_name)
+        .into_iter()
+        .next()
+}
+
+/// All values of `key_name` in a `.env.keys` file, the last one first: a file merged by hand may
+/// hold an old key before the one that matches, each is a candidate to check against the public
+/// key (review §2.4). Same reading rules as [`read_private_key_from_keys_file`].
+pub fn read_private_keys_from_keys_file(keys_file: &Path, key_name: &str) -> Vec<String> {
+    let Ok(entries) = dotenvy::from_path_iter(keys_file) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok((key, value)) if key == key_name => {
+                values.push(value.trim().trim_matches('"').to_owned())
+            }
+            Ok(_) => {}
+            // an I/O error would repeat forever: stop reading
+            Err(dotenvy::Error::Io(_)) => break,
+            Err(_) => {}
         }
-        Ok(_) => None,
-        // an I/O error would repeat forever: stop reading
-        Err(dotenvy::Error::Io(_)) => Some(None),
-        Err(_) => None,
-    })?
+    }
+    values.reverse();
+    values
 }
 
 /// The global key store `$DOTENVX_DIR/.env.keys.json` (default `$HOME/.dotenvx/.env.keys.json`),
@@ -348,9 +365,7 @@ pub fn find_private_key_with_env(
     };
     for keys_file in keys_files {
         for key_name in &key_names {
-            if let Some(private_key) = read_private_key_from_keys_file(&keys_file, key_name) {
-                candidates.push(private_key);
-            }
+            candidates.extend(read_private_keys_from_keys_file(&keys_file, key_name));
         }
     }
     let Some(public_key) = public_key else {
@@ -583,6 +598,43 @@ mod tests {
             None
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// review §2.4: every value of a repeated name is a candidate, the last one first
+    #[test]
+    fn test_repeated_private_key_names() {
+        let (sk, pk) = ecies::utils::generate_keypair();
+        let sk_hex = hex::encode(sk.serialize());
+        let pk_hex = hex::encode(pk.serialize_compressed());
+        let stale_key = "1".repeat(64);
+        let profile = Some(format!("t{}", uuid::Uuid::now_v7().simple()));
+        let key_name = get_private_key_name(&profile);
+        for (first, second) in [(&stale_key, &sk_hex), (&sk_hex, &stale_key)] {
+            let dir = tempfile::tempdir().unwrap();
+            let keys_file = dir.path().join(KEYS_FILE_NAME);
+            let env_file = dir
+                .path()
+                .join(format!(".env.{}", profile.as_ref().unwrap()));
+            std::fs::write(&env_file, "A=1\n").unwrap();
+            std::fs::write(
+                &keys_file,
+                format!("{key_name}=\"{first}\"\n{key_name}=\"{second}\"\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                read_private_keys_from_keys_file(&keys_file, &key_name),
+                vec![second.clone(), first.clone()]
+            );
+            // a single value is the last one, as when the file is loaded
+            assert_eq!(
+                read_private_key_from_keys_file(&keys_file, &key_name).as_ref(),
+                Some(second)
+            );
+            assert_eq!(
+                find_private_key(Some(&pk_hex), &profile, Some(&env_file)).unwrap(),
+                sk_hex
+            );
+        }
     }
 
     #[test]
