@@ -438,9 +438,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the private key of the repository's .env"]
     fn test_ecies_decrypt() {
-        let encrypted_text = "encrypted:BNexEwjKwt87k9aEgaSng1JY6uW8OkwMYEFTwEy/xyzDrQwQSDIUEXNlcwWi6rnvR1Q60G35NO4NWwhUYAaAON1LOnvMk+tJjTQJaM8DPeX2AJ8IzoTV44FLJsbOiMa77RLrnBv7";
+        let encrypted_text = "encrypted:BKG8UgGEmYBNYaW8mlsNh/lTamj882do2g+LcFi1j2MxnM9qCPqDDIvcjs/CJ5Y3bvnDdTVUu28vtq1L0i6hCYeSL5UFHnyv4X87k1bQQ3JlE8zm39k/L+rHO7giGjsWenJ4MHiz";
         let private_key = get_private_key(&None, &None).unwrap();
         println!("private_key: {private_key}");
         let text = decrypt_dotenvx_item(&private_key, encrypted_text).unwrap();
@@ -448,7 +447,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the private key of the repository's .env and mutates the process environment"]
     fn test_load_from_reader() {
         let dotenv_content = fs::read_to_string(".env").unwrap();
         let reader = Cursor::new(dotenv_content.as_bytes());
