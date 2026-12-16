@@ -2514,6 +2514,45 @@ fn set_keeps_crlf_line_endings() {
 }
 
 #[test]
+fn set_and_sync_append_new_keys_with_crlf() {
+    // review §3.7: lines added to a CRLF file used to end with `\n`, mixing line endings
+    let only_crlf = |content: &str| {
+        content.matches('\n').count() == content.matches("\r\n").count()
+            && content.ends_with("\r\n")
+    };
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    let header = sb.read(".env").replace('\n', "\r\n");
+    for (file, body) in [(".env", "A=1\r\n"), (".env.nl", "A=1")] {
+        sb.write(file, &format!("{header}{body}"));
+        sb.ok(&["set", "-f", file, "--plain", "NEW_KEY", "v"]);
+        let content = sb.read(file);
+        assert!(only_crlf(&content), "{file}: {content:?}");
+        assert!(
+            content.ends_with("A=1\r\nNEW_KEY=\"v\"\r\n"),
+            "{file}: {content:?}"
+        );
+    }
+
+    sb.ok(&["set", "--plain", "SYNC_ONE", "1"]);
+    sb.ok(&["set", "--plain", "SYNC_TWO", "2"]);
+    for body in ["A=1\r\n", "A=1"] {
+        sb.ok(&["init", "-f", ".env.test"]);
+        let target_header = sb.read(".env.test").replace('\n', "\r\n");
+        sb.write(".env.test", &format!("{target_header}{body}"));
+        sb.ok(&["sync", ".env", ".env.test"]);
+        let content = sb.read(".env.test");
+        assert!(only_crlf(&content), "{content:?}");
+        assert!(content.contains("A=1\r\nNEW_KEY="), "{content:?}");
+        assert!(
+            content.contains("SYNC_ONE=\"1\"\r\nSYNC_TWO=\"2\"\r\n"),
+            "{content:?}"
+        );
+        std::fs::remove_file(sb.path(".env.test")).unwrap();
+    }
+}
+
+#[test]
 fn run_in_spring_project_without_env_file() {
     // review §2.3: run must not parse an auto-detected .properties file as a dotenv file
     let sb = Sandbox::new();

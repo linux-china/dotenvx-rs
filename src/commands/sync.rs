@@ -6,8 +6,8 @@ use crate::commands::{
     construct_env_file_header, dotenv_double_quote, entry_line_count, get_dotenvx_home,
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
     get_public_key_name_for_file, is_public_key_name, is_sensitive_key, keys_file_for_env_file,
-    private_key_exists_in_file, properties_escape, resign_env_file_if_signed, split_assignment,
-    write_key_pair, write_private_key_to_file,
+    line_ending_of, private_key_exists_in_file, properties_escape, resign_env_file_if_signed,
+    split_assignment, write_key_pair, write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -305,14 +305,16 @@ fn sync_to_existing_target(source: &str, target: &str) {
     }
     let target_file_content = fs::read_to_string(target)
         .unwrap_or_else(|e| fail(format!("failed to read {target}: {e}")));
+    // appended lines use the target's own line ending, so CRLF files stay CRLF (review §3.7)
+    let nl = line_ending_of(&target_file_content);
     let separator = if target_file_content.is_empty() || target_file_content.ends_with('\n') {
         ""
     } else {
-        "\n"
+        nl
     };
     let new_content = format!(
-        "{target_file_content}{separator}{}\n",
-        absent_variables.join("\n")
+        "{target_file_content}{separator}{}{nl}",
+        absent_variables.join(nl)
     );
     if let Err(e) = crate::commands::write_env_file(target, new_content.as_bytes()) {
         fail(format!("failed to write {target}: {e}"));

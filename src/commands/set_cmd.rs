@@ -3,8 +3,8 @@ use crate::commands::framework::detect_framework;
 use crate::commands::{
     adjust_env_key, create_env_file, dotenv_double_quote, get_env_file_arg,
     get_or_create_public_key_for_file, get_public_key_for_file, is_sensitive_key, is_valid_env_key,
-    properties_escape, replace_key_entries, resign_env_file_if_signed, shell_single_quote,
-    update_env_file,
+    line_ending_of, properties_escape, replace_key_entries, resign_env_file_if_signed,
+    shell_single_quote, update_env_file,
 };
 use arboard::Clipboard;
 use clap::ArgMatches;
@@ -178,10 +178,11 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
         resign_env_file_if_signed(&env_file, &env_file_content);
         println!("Updated {key} in {env_file}");
     } else {
-        // Add new key
+        // Add new key, with the file's own line ending so CRLF files stay CRLF (review §3.7);
+        // `update_env_file` ends the file with the same line ending
         let mut new_content = env_file_content.clone();
         if !new_content.is_empty() && !new_content.ends_with('\n') {
-            new_content.push('\n');
+            new_content.push_str(line_ending_of(&env_file_content));
         }
         new_content.push_str(&make_pair(false));
         update_env_file(&env_file, &public_key, &new_content);
