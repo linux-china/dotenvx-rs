@@ -767,7 +767,10 @@ pub fn create_env_file<P: AsRef<Path>>(
         let file_content =
             fs::read_to_string(&env_file).or_exit(format!("failed to read {display}"));
         if !content_has_public_key_for_file(&file_content, file_name) {
-            let file_content = format!("{}\n{}", header_text.trim(), file_content);
+            // the header uses the line ending of the file (review §3.6)
+            let nl = line_ending_of(&file_content);
+            let header = with_line_ending(header_text.trim(), nl);
+            let file_content = format!("{header}{nl}{file_content}");
             write_env_file(&env_file, file_content.as_bytes())
                 .or_exit(format!("failed to write {display}"));
             println!(
@@ -1060,6 +1063,19 @@ pub fn replace_key_entries(
     key: &str,
     make_pair: impl Fn(bool) -> String,
 ) -> Option<String> {
+    replace_key_entries_with(content, env_file, key, |line| {
+        make_pair(line_has_export_prefix(env_file, line))
+    })
+}
+
+/// 和 [`replace_key_entries`] 一样，但 `make_line` 拿到的是被替换条目的第一行（不含行尾），
+/// 返回替换后的内容（不含行尾）。多行值的续行永远不会被当作 `key` 的定义（review §3.6）。
+pub fn replace_key_entries_with(
+    content: &str,
+    env_file: &str,
+    key: &str,
+    make_line: impl Fn(&str) -> String,
+) -> Option<String> {
     let raw_lines: Vec<&str> = content.split_inclusive('\n').collect();
     let lines: Vec<&str> = raw_lines
         .iter()
@@ -1072,7 +1088,7 @@ pub fn replace_key_entries(
         let count = entry_span(env_file, &lines, i);
         if line_defines_key(env_file, lines[i], key) {
             let last = raw_lines[i + count - 1];
-            new_content.push_str(&make_pair(line_has_export_prefix(env_file, lines[i])));
+            new_content.push_str(&make_line(lines[i]));
             new_content.push_str(&last[last.trim_end_matches(['\r', '\n']).len()..]);
             replaced = true;
         } else {
@@ -1204,31 +1220,32 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
         let existing_public_key =
             get_key_value_in_file_content(&env_file_content, file_name, &existing_key_name);
         if existing_public_key.is_none() {
-            let file_content = format!("{}\n{}", header_text.trim(), env_file_content);
+            let nl = line_ending_of(&env_file_content);
+            let header = with_line_ending(header_text.trim(), nl);
+            let file_content = format!("{header}{nl}{env_file_content}");
             write_env_file(&env_file, file_content.as_bytes())?;
             println!("{}", format!("✔ public key added in {file_name}").green());
         } else if existing_public_key.as_deref() != Some(public_key) {
-            // update existing public key
-            let mut new_content = String::new();
-            for line in env_file_content.lines() {
-                if line_defines_key(file_name, line, &existing_key_name) {
+            // update existing public key: other lines (line endings, multi-line values, a missing
+            // trailing newline) are kept as they are (review §3.6)
+            let suffix = if file_name.ends_with(".xml") {
+                " -->"
+            } else {
+                ""
+            };
+            let new_content = replace_key_entries_with(
+                &env_file_content,
+                file_name,
+                &existing_key_name,
+                |line| {
                     // keep the indentation or comment prefix (`# `, `<!-- `) of embedded pairs
                     let prefix = line
                         .find(existing_key_name.as_str())
                         .map_or("", |i| &line[..i]);
-                    let suffix = if file_name.ends_with(".xml") {
-                        " -->"
-                    } else {
-                        ""
-                    };
-                    new_content.push_str(&format!(
-                        "{prefix}{env_pub_key_name}=\"{public_key}\"{suffix}\n"
-                    ));
-                } else {
-                    new_content.push_str(line);
-                    new_content.push('\n');
-                }
-            }
+                    format!("{prefix}{env_pub_key_name}=\"{public_key}\"{suffix}")
+                },
+            )
+            .unwrap_or(env_file_content);
             write_env_file(&env_file, new_content.as_bytes())?;
             println!(
                 "{}",
@@ -1318,11 +1335,10 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
         let existing_private_key = get_key_value_in_content(&env_keys_content, private_key_name);
         // no key in the file, we add it
         if existing_private_key.is_none() {
+            let nl = line_ending_of(&env_keys_content);
             let new_content = format!(
-                "{}\n{}=\"{}\"\n",
-                env_keys_content.trim(),
-                private_key_name,
-                private_key_value
+                "{}{nl}{private_key_name}=\"{private_key_value}\"{nl}",
+                env_keys_content.trim_end()
             );
             write_private_file(&env_keys_file, new_content.as_bytes())?;
             println!(
@@ -1351,16 +1367,12 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
             old_key_pair.comment = Some(format!("backup of {private_key_name} before overwrite"));
             write_key_pair(&old_key_pair)
                 .map_err(|e| format!("failed to back up the old {private_key_name}: {e}"))?;
-            // update existing private key
-            let mut new_content = String::new();
-            for line in env_keys_content.lines() {
-                if line_has_key(line, private_key_name) {
-                    new_content.push_str(&format!("{private_key_name}=\"{private_key_value}\"\n"));
-                } else {
-                    new_content.push_str(line);
-                    new_content.push('\n');
-                }
-            }
+            // update existing private key, keeping the other lines as they are (review §3.6)
+            let new_content =
+                replace_key_entries_with(&env_keys_content, file_name, private_key_name, |_| {
+                    format!("{private_key_name}=\"{private_key_value}\"")
+                })
+                .unwrap_or(env_keys_content);
             if let Some(parent_dir) = env_keys_file.as_ref().parent() {
                 if !parent_dir.exists() {
                     fs::create_dir_all(parent_dir)?;
@@ -2244,6 +2256,46 @@ mod tests {
         );
     }
 
+    /// review §3.6: updating the public key keeps CRLF, a missing trailing newline and
+    /// continuation lines of multi-line values that look like the public key
+    #[test]
+    fn test_write_public_key_update_keeps_crlf_and_multiline() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join(".env.test");
+        let old = EcKeyPair::generate().get_pk_hex();
+        let content = format!(
+            "DOTENV_PUBLIC_KEY_TEST=\"{old}\"\r\nMSG=\"a\r\nDOTENV_PUBLIC_KEY_TEST=x\"\r\nA=1"
+        );
+        fs::write(&env_file, &content).unwrap();
+        let new = EcKeyPair::generate().get_pk_hex();
+        write_public_key_to_file(&env_file, &new).unwrap();
+        assert_eq!(
+            fs::read_to_string(&env_file).unwrap(),
+            format!(
+                "DOTENV_PUBLIC_KEY_TEST=\"{new}\"\r\nMSG=\"a\r\nDOTENV_PUBLIC_KEY_TEST=x\"\r\nA=1"
+            )
+        );
+    }
+
+    /// review §3.6: a public key header added to an existing CRLF file is CRLF too
+    #[test]
+    fn test_public_key_header_added_to_crlf_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let public_key = EcKeyPair::generate().get_pk_hex();
+        let env_file = dir.path().join(".env.test");
+        fs::write(&env_file, "A=1\r\nB=2").unwrap();
+        write_public_key_to_file(&env_file, &public_key).unwrap();
+        let content = fs::read_to_string(&env_file).unwrap();
+        assert!(content.ends_with("\r\nA=1\r\nB=2"), "{content:?}");
+        assert!(!content.replace("\r\n", "").contains('\n'), "{content:?}");
+        let env_file = dir.path().join(".env.other");
+        fs::write(&env_file, "A=1\r\nB=2").unwrap();
+        create_env_file(&env_file, &public_key, None, &None, &None);
+        let content = fs::read_to_string(&env_file).unwrap();
+        assert!(content.ends_with("\r\nA=1\r\nB=2"), "{content:?}");
+        assert!(!content.replace("\r\n", "").contains('\n'), "{content:?}");
+    }
+
     #[test]
     fn test_write_private_key_refuses_to_overwrite() {
         // write_private_key_to_file also writes the global key store, only run when isolated
@@ -2281,16 +2333,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys_file = dir.path().join(KEYS_FILE_NAME);
         let old = EcKeyPair::generate();
+        // CRLF and a missing trailing newline are kept (review §3.6)
         fs::write(
             &keys_file,
-            format!("DOTENV_PRIVATE_KEY=\"{}\"\n", old.get_sk_hex()),
+            format!("# keys\r\nDOTENV_PRIVATE_KEY=\"{}\"", old.get_sk_hex()),
         )
         .unwrap();
         let new = EcKeyPair::generate();
         let key_pair = KeyPair::new(&new.get_pk_hex(), &new.get_sk_hex(), &None);
         write_private_key_to_file(&keys_file, "DOTENV_PRIVATE_KEY", &key_pair, true).unwrap();
         let content = fs::read_to_string(&keys_file).unwrap();
-        assert!(content.contains(&format!("DOTENV_PRIVATE_KEY=\"{}\"", new.get_sk_hex())));
+        assert_eq!(
+            content,
+            format!("# keys\r\nDOTENV_PRIVATE_KEY=\"{}\"", new.get_sk_hex())
+        );
         // the old key pair is backed up, clean up both entries in the isolated store
         let (old_found, new_found) = DotenvxKeyStore::update_global(|store| {
             let old_found = store
@@ -2314,15 +2370,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // an existing .env.keys: a new file would also update the ignore files in the cwd
         let keys_file = dir.path().join(KEYS_FILE_NAME);
-        fs::write(&keys_file, "# keys\n").unwrap();
+        // a key added to a CRLF file is CRLF too (review §3.6)
+        fs::write(&keys_file, "# keys\r\n").unwrap();
         let pair = EcKeyPair::generate();
         let key_pair = KeyPair::new(&pair.get_pk_hex(), &pair.get_sk_hex(), &None);
         write_private_key_to_file(&keys_file, "DOTENV_PRIVATE_KEY_TEST", &key_pair, false).unwrap();
         let content = fs::read_to_string(&keys_file).unwrap();
-        assert!(content.contains(&format!(
-            "DOTENV_PRIVATE_KEY_TEST=\"{}\"",
-            pair.get_sk_hex()
-        )));
+        assert_eq!(
+            content,
+            format!(
+                "# keys\r\nDOTENV_PRIVATE_KEY_TEST=\"{}\"\r\n",
+                pair.get_sk_hex()
+            )
+        );
         // the key pair went to the isolated global store, remove it again
         assert!(DotenvxKeyStore::global_path().starts_with(&dotenvx_dir));
         let removed = DotenvxKeyStore::update_global(|store| {

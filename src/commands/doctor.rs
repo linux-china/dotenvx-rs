@@ -3,7 +3,8 @@ use crate::commands::linter::lint;
 use crate::commands::model::{extract_front_matter, get_signature};
 use crate::commands::{
     entry_span, get_dotenvx_home, get_public_key_name_for_file, is_encrypted_value_text,
-    is_sensitive_key, list_env_files, split_assignment, write_env_file,
+    is_sensitive_key, line_ending_of, list_env_files, split_assignment, split_lines,
+    with_line_ending, write_env_file,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -122,19 +123,20 @@ fn has_front_matter_id(content: &str) -> bool {
 /// or as a new front matter block at the top when the file has none.
 fn add_front_matter_uuid(content: &str, uuid: &str) -> String {
     let is_marker = |line: &str| line.starts_with("# ---") || line.starts_with("#---");
-    let lines: Vec<&str> = content.lines().collect();
+    // keep the line endings (CRLF) of the file and its trailing newline, or lack of it (review §3.6)
+    let nl = line_ending_of(content);
+    let (lines, raw) = split_lines(content);
     if lines.first().is_some_and(|line| is_marker(line))
         && let Some(end) = lines[1..].iter().position(|line| is_marker(line))
     {
-        let mut new_lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
-        new_lines.insert(end + 1, format!("# uuid: {uuid}"));
-        let mut new_content = new_lines.join("\n");
-        if content.ends_with('\n') {
-            new_content.push('\n');
-        }
-        return new_content;
+        let (before, after) = raw.split_at(end + 1);
+        return format!("{}# uuid: {uuid}{nl}{}", before.concat(), after.concat());
     }
-    format!("# ---\n# uuid: {uuid}\n# name: app_name\n# group: group_name\n# ---\n{content}")
+    let header = with_line_ending(
+        &format!("# ---\n# uuid: {uuid}\n# name: app_name\n# group: group_name\n# ---\n"),
+        nl,
+    );
+    format!("{header}{content}")
 }
 
 /// Add the missing front matter uuid to `file_path` atomically. A signed file is re-signed in
@@ -302,6 +304,19 @@ mod tests {
         assert_eq!(
             content,
             "# ---\n# name: app\n# sign: xx\n# uuid: u1\n# ---\nA=1\n"
+        );
+    }
+
+    /// review §3.6: CRLF and a missing trailing newline are kept
+    #[test]
+    fn test_add_front_matter_uuid_keeps_crlf() {
+        assert_eq!(
+            add_front_matter_uuid("# ---\r\n# name: app\r\n# ---\r\nA=1", "u1"),
+            "# ---\r\n# name: app\r\n# uuid: u1\r\n# ---\r\nA=1"
+        );
+        assert_eq!(
+            add_front_matter_uuid("A=1\r\n", "u1"),
+            "# ---\r\n# uuid: u1\r\n# name: app_name\r\n# group: group_name\r\n# ---\r\nA=1\r\n"
         );
     }
 }
