@@ -55,12 +55,8 @@ pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
         );
         std::process::exit(1);
     }
-    create_env_file(&env_file, &public_key, Some(&pair), &group_arg, &name_arg);
-    let env_file_path = PathBuf::from(&env_file)
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
+    // persist the private key first, and only then write the public key into the env file:
+    // a public key without its private key would make every value encrypted with it unrecoverable (review §2.4)
     let mut key_pair = KeyPair::from(
         &public_key,
         &kp.get_sk_hex(),
@@ -68,7 +64,7 @@ pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
         &name_arg,
         profile,
     );
-    key_pair.path = Some(env_file_path);
+    key_pair.path = Some(absolute_env_file_path(&env_file));
     if PathBuf::from(KEYS_FILE_NAME).exists() {
         if let Err(e) =
             write_private_key_to_file(KEYS_FILE_NAME, &private_key_name, &key_pair, false)
@@ -81,21 +77,51 @@ pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
         }
     } else {
         // write to global .env.keys.json file, no local .env.key file generated
-        write_key_pair(&key_pair).unwrap();
+        let key_store_file = get_dotenvx_home().join(".env.keys.json");
+        if let Err(e) = write_key_pair(&key_pair) {
+            eprintln!(
+                "{}",
+                format!(
+                    "Failed to save private key to {}: {e}. {env_file} is not created.",
+                    key_store_file.display()
+                )
+                .red()
+            );
+            std::process::exit(1);
+        }
         let private_key_short = &key_pair.private_key[0..6];
         println!(
             "{}",
             format!(
                 "✔ private key({private_key_short}) saved to {}",
-                get_dotenvx_home().join(".env.keys.json").display()
+                key_store_file.display()
             )
             .green()
         );
     }
+    create_env_file(&env_file, &public_key, Some(&pair), &group_arg, &name_arg);
     println!(
         "{}",
         format!("✔ Succeed, please check file({env_file}).").green()
     );
+}
+
+/// Absolute path of the env file, which may not exist yet: canonicalize what exists
+/// (the file, else its parent directory) so it matches the canonical path stored by other commands.
+fn absolute_env_file_path(env_file: &str) -> String {
+    let path = Path::new(env_file);
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical.to_string_lossy().to_string();
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = match (
+        absolute.parent().and_then(|dir| dir.canonicalize().ok()),
+        absolute.file_name(),
+    ) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => absolute,
+    };
+    resolved.to_string_lossy().to_string()
 }
 
 fn generate_kp_and_export() {

@@ -202,6 +202,41 @@ fn init_with_profile_creates_profile_env_file() {
 }
 
 #[test]
+fn init_does_not_write_env_file_when_private_key_cannot_be_saved() {
+    // review §2.4: a public key without its private key makes encrypted values unrecoverable
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.dotenvx_dir()).unwrap();
+    let store_file = sb.dotenvx_dir().join(".env.keys.json");
+    fs::write(&store_file, "not json").unwrap();
+    let output = sb.run(&["init"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Failed to save private key"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!sb.path(".env").exists());
+    // the corrupted store is left untouched
+    assert_eq!(fs::read_to_string(&store_file).unwrap(), "not json");
+}
+
+#[test]
+fn init_records_absolute_env_file_path_in_global_store() {
+    let sb = Sandbox::new();
+    sb.ok(&["init", "-f", "sub/.env"]);
+    let public_key = raw_value(&sb.read("sub/.env"), "DOTENV_PUBLIC_KEY").unwrap();
+    let store: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(sb.dotenvx_dir().join(".env.keys.json")).unwrap())
+            .unwrap();
+    let expected = sb.path("sub/.env").canonicalize().unwrap();
+    assert_eq!(
+        store["keys"][&public_key]["path"].as_str(),
+        Some(expected.to_str().unwrap()),
+        "{store}"
+    );
+}
+
+#[test]
 fn init_does_not_overwrite_env_file_with_public_key() {
     let sb = Sandbox::new();
     sb.ok(&["init"]);
