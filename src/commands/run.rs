@@ -1,4 +1,4 @@
-use crate::commands::get_env_file_arg;
+use crate::commands::{default_dotenv_file, get_env_file_arg};
 use clap::ArgMatches;
 use dotenvx_rs::dotenvx;
 use std::env;
@@ -13,14 +13,7 @@ pub fn run_command(
         eprintln!("Please supply command to run");
         return 1;
     }
-    let env_file = get_env_file_arg(command_matches, profile);
-    // `-f` or `-p` given: the env file must exist, otherwise the command would run without its variables (review #9)
-    let is_explicit = command_matches
-        .try_get_one::<String>("env-file")
-        .ok()
-        .flatten()
-        .is_some()
-        || profile.is_some();
+    let (env_file, is_explicit) = run_env_file(command_matches, profile);
     let command_name = &command_and_args[0];
     let mut command_args: Vec<String> = command_and_args[1..].to_vec();
     run_command_with_dotenvx(command_name, &mut command_args, &env_file, is_explicit)
@@ -41,14 +34,32 @@ pub fn run_command_line(global_matches: &ArgMatches, profile: &Option<String>) -
         return 1;
     };
     let mut command_args: Vec<String> = command_args.to_vec();
-    let env_file = get_env_file_arg(global_matches, profile);
-    let is_explicit = global_matches
+    let (env_file, is_explicit) = run_env_file(global_matches, profile);
+    run_command_with_dotenvx(command_name, &mut command_args, &env_file, is_explicit)
+}
+
+/// The env file to load for `run`, and whether it must exist (`-f` or `-p` given: otherwise the
+/// command would run without its variables, review #9).
+///
+/// `.properties` files found by framework detection are skipped (review §2.3): their keys
+/// (`server.port`) are not environment variable names and the dotenv parser rejects their
+/// syntax (`server.port: 8080`). Spring Boot reads them itself.
+fn run_env_file(matches: &ArgMatches, profile: &Option<String>) -> (String, bool) {
+    let env_file_given = matches
         .try_get_one::<String>("env-file")
         .ok()
         .flatten()
-        .is_some()
-        || profile.is_some();
-    run_command_with_dotenvx(command_name, &mut command_args, &env_file, is_explicit)
+        .is_some();
+    let is_explicit = env_file_given || profile.is_some();
+    let env_file = get_env_file_arg(matches, profile);
+    if !env_file_given && is_properties_file(&env_file) {
+        return (default_dotenv_file(profile), is_explicit);
+    }
+    (env_file, is_explicit)
+}
+
+fn is_properties_file(env_file: &str) -> bool {
+    env_file.ends_with(".properties")
 }
 
 fn run_command_with_dotenvx(
@@ -57,6 +68,12 @@ fn run_command_with_dotenvx(
     env_file: &str,
     is_explicit: bool,
 ) -> i32 {
+    if is_properties_file(env_file) {
+        eprintln!(
+            "Failed to load {env_file}: run only loads .env files, the keys of a .properties file are not environment variable names"
+        );
+        return 1;
+    }
     if !std::path::Path::new(env_file).exists() {
         if is_explicit {
             eprintln!("Failed to load {env_file}: file not found");

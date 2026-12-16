@@ -642,7 +642,11 @@ pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &
         );
         // 只去掉开头的空白，保留原有的行尾（CRLF）；没有末尾换行时补一个
         let body = content.trim_start();
-        let newline = if body.is_empty() || body.ends_with('\n') { "" } else { "\n" };
+        let newline = if body.is_empty() || body.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
         let new_content = format!("{}\n{body}{newline}", header.trim());
         write_env_file(&env_file, new_content).unwrap();
     } else if content.ends_with("\n") {
@@ -1155,18 +1159,10 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
     Ok(())
 }
 
-pub fn get_env_file_arg(command_matches: &ArgMatches, profile: &Option<String>) -> String {
-    // `try_get_one`: the global command (`dotenvx -c ...`) has no `env-file` arg, see review #13
-    let env_file_arg = command_matches
-        .try_get_one::<String>("env-file")
-        .ok()
-        .flatten();
-    // specified .env file argument takes precedence
-    if let Some(env_file) = env_file_arg {
-        return env_file.clone();
-    }
-    // load env file by profile
-    let dotenv_file = if let Some(profile_name) = profile {
+/// The `.env` file of a profile, without any framework detection: `.env`, `.env.{profile}`,
+/// or `$DOTENVX_HOME/.env.{profile}` for `g_` profiles.
+pub fn default_dotenv_file(profile: &Option<String>) -> String {
+    if let Some(profile_name) = profile {
         if profile_name.starts_with("g_") {
             get_dotenvx_home()
                 .join(format!(".env.{profile_name}"))
@@ -1177,7 +1173,20 @@ pub fn get_env_file_arg(command_matches: &ArgMatches, profile: &Option<String>) 
         }
     } else {
         ".env".to_string()
-    };
+    }
+}
+
+pub fn get_env_file_arg(command_matches: &ArgMatches, profile: &Option<String>) -> String {
+    // `try_get_one`: the global command (`dotenvx -c ...`) has no `env-file` arg, see review #13
+    let env_file_arg = command_matches
+        .try_get_one::<String>("env-file")
+        .ok()
+        .flatten();
+    // specified .env file argument takes precedence
+    if let Some(env_file) = env_file_arg {
+        return env_file.clone();
+    }
+    let dotenv_file = default_dotenv_file(profile);
     // if the file does not exist in the current dir, we try to detect it
     if !Path::new(&dotenv_file).exists() {
         // detect other files

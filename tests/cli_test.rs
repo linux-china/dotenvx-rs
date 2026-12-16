@@ -2127,6 +2127,51 @@ fn set_keeps_crlf_line_endings() {
     assert_eq!(content, format!("{nl}X=\"2\"\n"));
 }
 
+#[test]
+fn run_in_spring_project_without_env_file() {
+    // review §2.3: run must not parse an auto-detected .properties file as a dotenv file
+    let sb = Sandbox::new();
+    sb.write("application.properties", "server.port: 8080\n");
+    let output = sb.run(&["run", "--", "true"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // Spring Boot layout: src/main/resources/application.properties, detected via pom.xml
+    let sb = Sandbox::new();
+    sb.write(
+        "pom.xml",
+        "<project><parent><groupId>org.springframework.boot</groupId></parent></project>\n",
+    );
+    fs::create_dir_all(sb.path("src/main/resources")).unwrap();
+    sb.write(
+        "src/main/resources/application.properties",
+        "server.port: 8080\n",
+    );
+    let output = sb.run(&["run", "--", "true"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // a .env next to application.properties is still loaded
+    sb.write(".env", "API_TOKEN=from-env\n");
+    let output = sb.run(&["run", "--", "sh", "-c", "printf %s \"$API_TOKEN\""]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "from-env");
+
+    // -p prod: application-prod.properties is not a substitute for .env.prod
+    let sb = Sandbox::new();
+    sb.write("application-prod.properties", "server.port: 8080\n");
+    let output = sb.run(&["-p", "prod", "run", "--", "true"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains(".env.prod"), "{}", stderr(&output));
+
+    // -f application.properties: a clear error instead of a dotenv parse error
+    let output = sb.run(&["run", "-f", "application-prod.properties", "--", "true"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("run only loads .env files"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Known bugs of review.md that are not fixed yet: remove the `#[ignore]` once they are.
 // ---------------------------------------------------------------------------------------------
@@ -2153,15 +2198,6 @@ fn run_falls_back_to_env_when_inferred_profile_file_is_missing() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(!sb.path(".env.development").exists());
     assert!(sb.read(".env").contains("FOO="));
-}
-
-#[test]
-#[ignore = "known bug: review §2.3, run parses an auto-selected .properties file with dotenvy"]
-fn run_in_spring_project_without_env_file() {
-    let sb = Sandbox::new();
-    sb.write("application.properties", "server.port: 8080\n");
-    let output = sb.run(&["run", "--", "true"]);
-    assert!(output.status.success(), "{}", stderr(&output));
 }
 
 #[test]
