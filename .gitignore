@@ -129,3 +129,7 @@ Cargo.lock
 bin/
 .envrc
 review.md
+
+# private keys: only the repository's test-only key pair at the root is tracked
+.env.keys
+!/.env.keys
