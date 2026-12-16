@@ -230,6 +230,20 @@ fn check_seal_password(password: &str) -> Result<(), &'static str> {
 
 /// Seal the key files, returns `false` when anything failed.
 fn encrypt_env_keys_file() -> bool {
+    let home_dir = home_dir_or_exit();
+    let env_keys_path = home_dir.join(".env.keys");
+    // the global key store: $DOTENVX_DIR/.env.keys.json, default $HOME/.dotenvx/.env.keys.json
+    let dotenvx_home = get_dotenvx_home();
+    let key_store_path = dotenvx_home.join(".env.keys.json");
+    // check before asking for a password: with no plaintext file there is nothing to do (review §3.17)
+    if !env_keys_path.exists() && !key_store_path.exists() {
+        println!(
+            "Nothing to seal: neither {} nor {} exists.",
+            env_keys_path.display(),
+            key_store_path.display()
+        );
+        return true;
+    }
     let Some(password) = prompt_password("Your password: ") else {
         return false;
     };
@@ -244,33 +258,38 @@ fn encrypt_env_keys_file() -> bool {
         eprintln!("Passwords do not match. Please try again.");
         return false;
     }
-    let home_dir = home_dir_or_exit();
     // encrypt the $HOME/.env.keys file to $HOME/.env.keys.aes
-    let keys_file_path = home_dir.join(".env.keys");
-    if keys_file_path.exists() {
+    let mut env_keys_sealed = false;
+    if env_keys_path.exists() {
         let encrypted_file_path = home_dir.join(".env.keys.aes");
-        if let Err(e) = seal_env_keys(&keys_file_path, &encrypted_file_path, &password) {
+        if let Err(e) = seal_env_keys(&env_keys_path, &encrypted_file_path, &password) {
             eprintln!("Failed to encrypt the $HOME/.env.keys file: {e}. Nothing changed.");
             return false;
         }
+        env_keys_sealed = true;
         println!("✔ Successfully encrypted the $HOME/.env.keys file to .env.keys.aes");
     }
-    // encrypt the $DOTENVX_DIR/.env.keys.json, default $HOME/.dotenvx/.env.keys.json
-    let dotenvx_home = get_dotenvx_home();
-    let keys_file_path = dotenvx_home.join(".env.keys.json");
-    if keys_file_path.exists() {
+    if key_store_path.exists() {
         let encrypted_file_path = dotenvx_home.join(".env.keys.json.aes");
         // merge, encrypt and remove under the key store lock (review §3.9)
-        match seal_key_store(&keys_file_path, &encrypted_file_path, &password) {
+        match seal_key_store(&key_store_path, &encrypted_file_path, &password) {
             Ok(_) => println!(
                 "✔ Successfully encrypted the {} file to .env.keys.json.aes",
-                keys_file_path.display()
+                key_store_path.display()
             ),
             Err(e) => {
                 eprintln!(
-                    "Failed to encrypt the {} file: {e}. Please check your password and try again.",
-                    keys_file_path.display()
+                    "Failed to encrypt the {} file: {e}. The plaintext key store is still in place.",
+                    key_store_path.display()
                 );
+                // the first step is not rolled back: say so, so the state is not a surprise
+                if env_keys_sealed {
+                    eprintln!(
+                        "Note: $HOME/.env.keys was already sealed into $HOME/.env.keys.aes (the plaintext \
+                         file was removed). Fix the problem above and run `dotenvx --seal` again to seal \
+                         the key store, or `dotenvx --unseal` to restore $HOME/.env.keys."
+                    );
+                }
                 return false;
             }
         }

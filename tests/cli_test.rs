@@ -2365,10 +2365,24 @@ fn failure_paths_exit_with_non_zero_code() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!stderr(&output).contains("panicked"), "{}", stderr(&output));
     // --seal/--unseal without a terminal to read the password from: an error, not a panic
+    // (--seal only asks for a password when there is a file to seal)
+    fs::write(sb.home.join(".env.keys"), "DOTENV_PRIVATE_KEY=abc\n").unwrap();
     for flag in ["--seal", "--unseal"] {
         let output = sb.run(&[flag]);
         assert_eq!(output.status.code(), Some(1), "{flag}: {}", stderr(&output));
     }
+}
+
+/// review §3.17: `--seal` with neither `$HOME/.env.keys` nor the key store says so, without
+/// asking for a password, and succeeds
+#[test]
+fn seal_with_nothing_to_seal() {
+    let sb = Sandbox::new();
+    let output = sb.run(&["--seal"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(out.contains("Nothing to seal"), "{out}");
+    assert!(!stderr(&output).contains("password"), "{}", stderr(&output));
 }
 
 /// review §2.1: these failures used to panic on an `unwrap()` (exit 134 with `panic = "abort"`),
