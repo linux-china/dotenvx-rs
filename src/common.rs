@@ -44,7 +44,9 @@ pub fn get_profile_name_from_env() -> Option<String> {
     profile_name_from_env_lookup(|name| env::var(name).ok())
 }
 
-fn profile_name_from_env_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn profile_name_from_env_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     const ENV_VARS: [&str; 7] = [
         "NODE_ENV",
         "RUN_ENV",
@@ -316,11 +318,25 @@ pub fn find_private_key(
     profile_name: &Option<String>,
     env_file: Option<&Path>,
 ) -> Result<String, String> {
+    find_private_key_with_env(public_key, profile_name, env_file, |name| {
+        env::var(name).ok()
+    })
+}
+
+/// Same as [`find_private_key`], but the `DOTENV_PRIVATE_KEY*` environment variables are read through
+/// `env_lookup` instead of the process environment, so tests can inject them without `env::set_var`
+/// (which is UB with tests running in parallel threads, review §5.3).
+pub fn find_private_key_with_env(
+    public_key: Option<&str>,
+    profile_name: &Option<String>,
+    env_file: Option<&Path>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
     let env_key_name = get_private_key_name(profile_name);
     let key_names = private_key_names(profile_name);
     let mut candidates: Vec<String> = Vec::new();
     for key_name in &key_names {
-        if let Ok(private_key) = env::var(key_name) {
+        if let Some(private_key) = env_lookup(key_name) {
             candidates.push(private_key);
         }
     }
@@ -349,7 +365,7 @@ pub fn find_private_key(
         candidates.push(private_key);
     }
     if env_key_name != "DOTENV_PRIVATE_KEY"
-        && let Ok(private_key) = env::var("DOTENV_PRIVATE_KEY")
+        && let Some(private_key) = env_lookup("DOTENV_PRIVATE_KEY")
     {
         candidates.push(private_key);
     }

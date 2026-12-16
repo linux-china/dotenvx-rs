@@ -124,11 +124,24 @@ pub fn from_read<R: Read>(reader: R) -> dotenvy::Result<()> {
 }
 
 pub fn from_read_iter<R: Read>(reader: R) -> dotenvy::Result<Vec<(String, String)>> {
+    from_read_iter_with_env(reader, |name| env::var(name).ok())
+}
+
+/// [`from_read_iter`] with the environment (profile and private key variables) read through `env_lookup`
+fn from_read_iter_with_env<R: Read>(
+    reader: R,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> dotenvy::Result<Vec<(String, String)>> {
     let mut items: Vec<(String, String)> = vec![];
     let entries = dotenvy::from_read_iter(reader).collect::<dotenvy::Result<Vec<_>>>()?;
     let public_key = get_public_key_from_entries(&entries);
-    let private_key =
-        get_private_key(&public_key, &get_profile_name_from_env()).map_err(|e| e.to_string());
+    let profile_name = crate::common::profile_name_from_env_lookup(&env_lookup);
+    let private_key = crate::common::find_private_key_with_env(
+        public_key.as_deref(),
+        &profile_name,
+        None,
+        &env_lookup,
+    );
     for (key, value) in entries {
         let plain_value = check_and_decrypt(&private_key, &public_key, value)?;
         items.push((key, plain_value));
@@ -424,8 +437,8 @@ mod tests {
         // Assuming the private key is set correctly in the environment,
         // The decryption will depend on the actual private key used
     }
-    /// self-contained: generated key pair, the private key is passed via `DOTENV_PRIVATE_KEY`
-    /// (verified against the public key, so it can't be picked up by other tests by mistake)
+    /// self-contained: generated key pair, the private key is passed via an injected `DOTENV_PRIVATE_KEY`,
+    /// the process environment is not touched (review §5.3)
     #[test]
     fn test_load_from_reader_iterator() {
         let (sk, pk) = ecies::utils::generate_keypair();
@@ -433,9 +446,8 @@ mod tests {
         let pk_hex = hex::encode(pk.serialize_compressed());
         let encrypted = encrypt_dotenvx_item(&pk_hex, "World").unwrap();
         let content = format!("DOTENV_PUBLIC_KEY={pk_hex}\nHELLO={encrypted}\nPLAIN=text\n");
-        unsafe { env::set_var("DOTENV_PRIVATE_KEY", &sk_hex) };
-        let items = from_read_iter(Cursor::new(content.as_bytes()));
-        unsafe { env::remove_var("DOTENV_PRIVATE_KEY") };
+        let env = |name: &str| (name == "DOTENV_PRIVATE_KEY").then(|| sk_hex.clone());
+        let items = from_read_iter_with_env(Cursor::new(content.as_bytes()), env);
         let items: HashMap<String, String> = items.unwrap().into_iter().collect();
         assert_eq!(items.get("HELLO").map(String::as_str), Some("World"));
         assert_eq!(items.get("PLAIN").map(String::as_str), Some("text"));
@@ -502,14 +514,21 @@ mod tests {
         let profile = format!("t{}", uuid::Uuid::now_v7().simple());
         let key_name = format!("DOTENV_PRIVATE_KEY_{}", profile.to_uppercase());
         let profile_name = Some(profile);
-        unsafe { env::set_var(&key_name, hex::encode(other_sk.serialize())) };
+        // the environment is injected, not set with `env::set_var` (review §5.3)
+        let env_with = |private_key: String| {
+            let key_name = key_name.clone();
+            move |name: &str| (name == key_name).then(|| private_key.clone())
+        };
+        let find = |private_key: String| {
+            crate::common::find_private_key_with_env(
+                Some(&pk_hex),
+                &profile_name,
+                None,
+                env_with(private_key),
+            )
+        };
         // the mismatched key is never returned for the public key
-        assert!(get_private_key(&Some(pk_hex.clone()), &profile_name).is_err());
-        unsafe { env::set_var(&key_name, &sk_hex) };
-        assert_eq!(
-            get_private_key(&Some(pk_hex), &profile_name).unwrap(),
-            sk_hex
-        );
-        unsafe { env::remove_var(&key_name) };
+        assert!(find(hex::encode(other_sk.serialize())).is_err());
+        assert_eq!(find(sk_hex.clone()).unwrap(), sk_hex);
     }
 }

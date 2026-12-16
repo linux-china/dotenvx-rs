@@ -403,10 +403,28 @@ pub fn get_private_key_for_public_key(
     profile_name: &Option<String>,
     env_file: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    Ok(dotenvx_rs::common::find_private_key(
+    get_private_key_for_public_key_with_env(public_key, profile_name, env_file, &process_env)
+}
+
+/// Reads environment variables. The key lookups take it as a parameter, so tests can inject
+/// variables instead of calling `env::set_var` from parallel test threads (review §5.3).
+type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn process_env(name: &str) -> Option<String> {
+    env::var(name).ok()
+}
+
+fn get_private_key_for_public_key_with_env(
+    public_key: &str,
+    profile_name: &Option<String>,
+    env_file: Option<&str>,
+    env_lookup: EnvLookup,
+) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(dotenvx_rs::common::find_private_key_with_env(
         Some(public_key),
         profile_name,
         env_file.map(Path::new),
+        env_lookup,
     )?)
 }
 
@@ -421,16 +439,29 @@ fn dotenv_keys_files_for_env_file(env_file: &str, profile_name: &Option<String>)
 pub fn get_private_key(
     profile_name: &Option<String>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if let Some(public_key) = declared_public_key(profile_name)? {
-        return get_private_key_for_public_key(&public_key, profile_name, None);
+    get_private_key_with_env(profile_name, &process_env)
+}
+
+fn get_private_key_with_env(
+    profile_name: &Option<String>,
+    env_lookup: EnvLookup,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(public_key) = declared_public_key(profile_name, env_lookup)? {
+        return get_private_key_for_public_key_with_env(
+            &public_key,
+            profile_name,
+            None,
+            env_lookup,
+        );
     }
     let env_key_name = get_private_key_name(profile_name);
-    lookup_private_key(profile_name)?
+    lookup_private_key(profile_name, env_lookup)?
         .ok_or_else(|| format!("Private key not found: {env_key_name}").into())
 }
 
 fn lookup_private_key(
     profile_name: &Option<String>,
+    env_lookup: EnvLookup,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let key_names = private_key_names(profile_name);
     let dotenv_keys_file_path = get_dotenv_keys_file_path(profile_name);
@@ -443,7 +474,7 @@ fn lookup_private_key(
     };
     // same order as get_private_key_for_public_key: environment variable first, then .env.keys
     for key_name in &key_names {
-        if let Ok(private_key) = env::var(key_name) {
+        if let Some(private_key) = env_lookup(key_name) {
             return Ok(Some(trim_private_key(private_key)));
         }
     }
@@ -462,7 +493,7 @@ fn lookup_private_key(
 pub fn get_or_create_private_key(
     profile_name: &Option<String>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if let Some(private_key) = lookup_private_key(profile_name)? {
+    if let Some(private_key) = lookup_private_key(profile_name, &process_env)? {
         return Ok(private_key);
     }
     let env_key_name = get_private_key_name(profile_name);
@@ -482,7 +513,7 @@ pub fn get_or_create_private_key(
     let previous_content = fs::read(&file_path).ok();
     write_private_key_to_file(&file_path, &env_key_name, &key_pair, false)?;
     // make sure the new private key is persisted, otherwise values encrypted with it can never be decrypted
-    match lookup_private_key(profile_name) {
+    match lookup_private_key(profile_name, &process_env) {
         Ok(Some(saved_key)) if saved_key == private_key_hex => Ok(saved_key),
         _ => {
             // roll back the line just written: a line that does not parse breaks the file (review §1.2)
@@ -581,6 +612,7 @@ pub fn get_public_key(profile_name: &Option<String>) -> Result<String, Box<dyn s
 /// or under the dotenvx home for `g_` profiles) or in `DOTENV_PUBLIC_KEY_{PROFILE}`. Never derived from a private key.
 fn declared_public_key(
     profile_name: &Option<String>,
+    env_lookup: EnvLookup,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let env_key_name = get_public_key_name(profile_name);
     let env_file_name = if let Some(name) = profile_name {
@@ -611,7 +643,7 @@ fn declared_public_key(
         }
     }
     // read from environment variables
-    if let Ok(public_key) = env::var(&env_key_name)
+    if let Some(public_key) = env_lookup(&env_key_name)
         && !public_key.trim().is_empty()
     {
         return Ok(Some(public_key.trim().to_owned()));
@@ -623,7 +655,7 @@ fn resolve_public_key(
     profile_name: &Option<String>,
     create: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if let Some(public_key) = declared_public_key(profile_name)? {
+    if let Some(public_key) = declared_public_key(profile_name, &process_env)? {
         return Ok(public_key);
     }
     // get public key from the default private key
@@ -1825,10 +1857,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let kp = EcKeyPair::generate();
         let other = EcKeyPair::generate();
-        // a profile name unique to this test, so the env var doesn't leak into other tests
+        // a profile name unique to this test, so no real variable or .env.{profile} file can interfere
         let profile = format!("t{}", uuid::Uuid::now_v7().simple());
         let profile_name = Some(profile.clone());
         let key_name = get_private_key_name(&profile_name);
+        let pk_name = get_public_key_name(&profile_name);
+        // the environment is injected, never set with `env::set_var` (review §5.3)
+        let env_of = |vars: Vec<(String, String)>| {
+            move |name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        };
+        let no_env = env_of(vec![]);
         let env_file = dir.join(format!(".env.{profile}"));
         fs::write(&env_file, "A=1\n").unwrap();
         fs::write(
@@ -1837,44 +1875,59 @@ mod tests {
         )
         .unwrap();
         let env_file = env_file.to_str().unwrap();
+        let find = |public_key: &str, env_lookup: EnvLookup| {
+            get_private_key_for_public_key_with_env(
+                public_key,
+                &profile_name,
+                Some(env_file),
+                env_lookup,
+            )
+        };
         // .env.keys holds a mismatched key: rejected
-        assert!(
-            get_private_key_for_public_key(&kp.get_pk_hex(), &profile_name, Some(env_file))
-                .is_err()
-        );
+        assert!(find(&kp.get_pk_hex(), &no_env).is_err());
         // a mismatched env var is skipped as well, the matching .env.keys entry is used
-        unsafe { env::set_var(&key_name, other.get_sk_hex()) };
+        let other_in_env = env_of(vec![(key_name.clone(), other.get_sk_hex())]);
         fs::write(
             dir.join(KEYS_FILE_NAME),
             format!("{key_name}={}\n", kp.get_sk_hex()),
         )
         .unwrap();
         assert_eq!(
-            get_private_key_for_public_key(&kp.get_pk_hex(), &profile_name, Some(env_file))
-                .unwrap(),
+            find(&kp.get_pk_hex(), &other_in_env).unwrap(),
             kp.get_sk_hex()
         );
         // the environment variable comes first when both match
         assert_eq!(
-            get_private_key_for_public_key(&other.get_pk_hex(), &profile_name, Some(env_file))
-                .unwrap(),
+            find(&other.get_pk_hex(), &other_in_env).unwrap(),
+            other.get_sk_hex()
+        );
+        // a mismatched DOTENV_PRIVATE_KEY (the last resort for profiles) is skipped too
+        let fallback = env_of(vec![("DOTENV_PRIVATE_KEY".to_owned(), other.get_sk_hex())]);
+        assert_eq!(find(&kp.get_pk_hex(), &fallback).unwrap(), kp.get_sk_hex());
+        // ... and used when it matches
+        assert_eq!(
+            find(&other.get_pk_hex(), &fallback).unwrap(),
             other.get_sk_hex()
         );
         // unverified lookup: environment variable first, same order as the verified lookup
         assert_eq!(
-            lookup_private_key(&profile_name).unwrap(),
+            lookup_private_key(&profile_name, &other_in_env).unwrap(),
             Some(other.get_sk_hex())
         );
         // a declared public key makes get_private_key verify: the env var doesn't match it
-        let pk_name = get_public_key_name(&profile_name);
-        unsafe { env::set_var(&pk_name, kp.get_pk_hex()) };
-        assert!(get_private_key(&profile_name).is_err());
-        unsafe { env::set_var(&key_name, kp.get_sk_hex()) };
-        assert_eq!(get_private_key(&profile_name).unwrap(), kp.get_sk_hex());
-        unsafe {
-            env::remove_var(&key_name);
-            env::remove_var(&pk_name);
-        }
+        let declared_mismatch = env_of(vec![
+            (pk_name.clone(), kp.get_pk_hex()),
+            (key_name.clone(), other.get_sk_hex()),
+        ]);
+        assert!(get_private_key_with_env(&profile_name, &declared_mismatch).is_err());
+        let declared_match = env_of(vec![
+            (pk_name.clone(), kp.get_pk_hex()),
+            (key_name.clone(), kp.get_sk_hex()),
+        ]);
+        assert_eq!(
+            get_private_key_with_env(&profile_name, &declared_match).unwrap(),
+            kp.get_sk_hex()
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -511,21 +511,23 @@ pub struct DuckSecret {
 }
 
 impl DuckSecret {
-    fn from_env(name: String) -> Option<Self> {
+    /// the object `DUCKDB__{name}` defined in `vars` (the environment variables)
+    fn from_vars(name: String, vars: &[(String, String)]) -> Option<Self> {
         let obj_prefix = format!("DUCKDB__{name}__");
         let child_type_key = format!("{obj_prefix}TYPE");
-        if let Ok(obj_type) = env::var(format!("DUCKDB__{name}")) {
-            let child_type = env::var(&child_type_key).ok();
+        let var = |key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        if let Some(obj_type) = var(&format!("DUCKDB__{name}")) {
+            let child_type = var(&child_type_key);
             let mut db_obj = DuckSecret {
                 name: name.to_lowercase(),
                 obj_type,
                 child_type,
                 variables: HashMap::new(),
             };
-            for (key, value) in env::vars() {
-                if key.starts_with(&obj_prefix) && key != child_type_key {
+            for (key, value) in vars {
+                if key.starts_with(&obj_prefix) && key != &child_type_key {
                     let var_key = key.trim_start_matches(&obj_prefix).to_string();
-                    db_obj.variables.insert(var_key, value);
+                    db_obj.variables.insert(var_key, value.clone());
                 }
             }
             if !db_obj.variables.is_empty() {
@@ -646,17 +648,22 @@ fn ducklake_attach_sql(db_name: &str, value: &str) -> Option<String> {
 }
 
 fn get_duckdb_args() -> Vec<String> {
+    get_duckdb_args_from(&env::vars().collect::<Vec<_>>())
+}
+
+/// duckdb arguments from `vars` (the environment variables), tests pass them instead of `env::set_var` (review §5.3)
+fn get_duckdb_args_from(vars: &[(String, String)]) -> Vec<String> {
     let mut args: Vec<String> = vec![];
     let mut obj_names: Vec<String> = Vec::new();
     let mut misc_sql_sentences: Vec<String> = Vec::new();
     let mut encrypt_db_included = false;
-    for (key, value) in env::vars() {
+    for (key, value) in vars {
         if let Some(parquet_key_name) = key.strip_prefix("DUCKDB__PARQUET__") {
             // https://duckdb.org/docs/stable/data/parquet/encryption
-            misc_sql_sentences.push(parquet_key_sql(&parquet_key_name.to_lowercase(), &value));
+            misc_sql_sentences.push(parquet_key_sql(&parquet_key_name.to_lowercase(), value));
         } else if let Some(db_name) = key.strip_prefix("DUCKDB__ENCRYPTED__") {
             // https://duckdb.org/docs/stable/sql/statements/attach#database-encryption
-            if let Some(sql) = encrypted_attach_sql(&db_name.to_lowercase(), &value) {
+            if let Some(sql) = encrypted_attach_sql(&db_name.to_lowercase(), value) {
                 misc_sql_sentences.push(sql);
                 encrypt_db_included = true;
             } else {
@@ -667,7 +674,7 @@ fn get_duckdb_args() -> Vec<String> {
             }
         } else if let Some(db_name) = key.strip_prefix("DUCKDB__DUCKLAKE__") {
             // https://ducklake.select/docs/stable/duckdb/usage/connecting
-            if let Some(sql) = ducklake_attach_sql(&db_name.to_lowercase(), &value) {
+            if let Some(sql) = ducklake_attach_sql(&db_name.to_lowercase(), value) {
                 misc_sql_sentences.push(sql);
             } else {
                 eprintln!(
@@ -694,7 +701,7 @@ fn get_duckdb_args() -> Vec<String> {
         args.push(misc_sql_sentences.join(" "));
     }
     for secret_name in obj_names {
-        if let Some(duck_obj) = DuckSecret::from_env(secret_name)
+        if let Some(duck_obj) = DuckSecret::from_vars(secret_name, vars)
             && let Some(sql) = duck_obj.to_sql()
         {
             if duck_obj.obj_type == "secret" {
@@ -1048,30 +1055,51 @@ mod tests {
 
     #[test]
     fn test_duckdb() {
-        unsafe {
-            env::set_var("DUCKDB__S3_SECRET", "secret");
-            env::set_var("DUCKDB__S3_SECRET__TYPE", "s3");
-            env::set_var("DUCKDB__S3_SECRET__KEY_ID", "1111");
-            env::set_var("DUCKDB__S3_SECRET__SECRET", "password");
-            env::set_var("DUCKDB__HTTP_SECRET", "secret");
-            env::set_var("DUCKDB__HTTP_SECRET__TYPE", "http");
-            env::set_var("DUCKDB__HTTP_SECRET__BEARER_TOKEN", "xxxx");
+        let vars: Vec<(String, String)> = [
+            ("DUCKDB__S3_SECRET", "secret"),
+            ("DUCKDB__S3_SECRET__TYPE", "s3"),
+            ("DUCKDB__S3_SECRET__KEY_ID", "1111"),
+            ("DUCKDB__S3_SECRET__SECRET", "password"),
+            ("DUCKDB__HTTP_SECRET", "secret"),
+            ("DUCKDB__HTTP_SECRET__TYPE", "http"),
+            ("DUCKDB__HTTP_SECRET__BEARER_TOKEN", "xxxx"),
             // encryption database
-            env::set_var("DUCKDB__SAKILA", "attach");
-            env::set_var("DUCKDB__SAKILA__TYPE", "sqlite");
-            env::set_var("DUCKDB__SAKILA__URL", "sakila.sqlite3");
-            env::set_var("DUCKDB__SAKILA__ENCRYPTION_KEY", "123456");
+            ("DUCKDB__SAKILA", "attach"),
+            ("DUCKDB__SAKILA__TYPE", "sqlite"),
+            ("DUCKDB__SAKILA__URL", "sakila.sqlite3"),
+            ("DUCKDB__SAKILA__ENCRYPTION_KEY", "123456"),
             // datalake
-            env::set_var("DUCKDB__LAKE1", "attach");
-            env::set_var(
+            ("DUCKDB__LAKE1", "attach"),
+            (
                 "DUCKDB__LAKE1__URL",
                 "ducklake:postgres:dbname=ducklake host=127.0.0.1 port=5432 user=postgres password=123456",
-            );
-            env::set_var("DUCKDB__LAKE1__DATA_PATH", "s3://lake1");
-        }
-        let args = get_duckdb_args();
-        for arg in args {
+            ),
+            ("DUCKDB__LAKE1__DATA_PATH", "s3://lake1"),
+            ("UNRELATED", "ignored"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        // the variables are passed in, the process environment is not touched (review §5.3)
+        let args = get_duckdb_args_from(&vars);
+        for arg in &args {
             println!("{arg}");
         }
+        let sqls: Vec<&String> = args.iter().filter(|a| *a != "--cmd").collect();
+        assert_eq!(args.len(), sqls.len() * 2);
+        assert_eq!(sqls.len(), 4, "{sqls:?}");
+        assert!(
+            sqls.iter()
+                .any(|s| s.contains("CREATE SECRET s3_secret") && s.contains("TYPE s3"))
+        );
+        assert!(sqls.iter().any(|s| s.contains("CREATE SECRET http_secret")));
+        assert!(
+            sqls.iter()
+                .any(|s| s.contains("ATTACH") && s.contains("sakila"))
+        );
+        assert!(
+            sqls.iter()
+                .any(|s| s.contains("ATTACH") && s.contains("lake1"))
+        );
     }
 }
