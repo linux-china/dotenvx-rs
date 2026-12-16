@@ -1,6 +1,6 @@
 use crate::commands::decrypt::decrypt_env_entries;
 use crate::commands::framework::detect_framework;
-use crate::commands::run::get_exit_code;
+use crate::commands::run::exec_command;
 use colored::Colorize;
 use dotenvx_rs::common::get_profile_name_from_env;
 use std::collections::HashMap;
@@ -104,13 +104,7 @@ pub fn run_shim(command_name: &str, command_args: &[String]) -> i32 {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        match command.spawn().and_then(|mut child| child.wait()) {
-            Ok(status) => get_exit_code(&status),
-            Err(e) => {
-                eprintln!("DOTENV-CMD-500: failed to run command {command_name}: {e}");
-                1
-            }
-        }
+        exec_command(&mut command, command_name)
     } else {
         eprintln!("Command not found: {command_name}");
         127

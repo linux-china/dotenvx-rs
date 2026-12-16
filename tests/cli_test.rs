@@ -1379,6 +1379,50 @@ fn run_propagates_exit_code() {
     assert_eq!(output.status.code(), Some(7));
 }
 
+/// review §3.10: on Unix `run` (and `-c`) replace dotenvx with the command through `exec`, so
+/// the command keeps dotenvx's PID and a signal sent to that PID (`docker stop` to PID 1)
+/// reaches the command; its death by the signal is reported as is.
+#[cfg(unix)]
+#[test]
+fn run_execs_command_in_place_and_signals_reach_it() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    for args in [
+        vec!["run", "--", "sh", "-c", "echo $$; exec sleep 30"],
+        vec!["-c", "sh -c 'echo $$; exec sleep 30'"],
+    ] {
+        let mut child = sb
+            .command(&args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("failed to run dotenvx");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        // the command runs as the dotenvx process itself, not as a child of it
+        assert_eq!(line.trim(), child.id().to_string(), "{args:?}");
+        let killed = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(15), "{args:?}: {status:?}");
+    }
+}
+
+#[test]
+fn run_reports_missing_command() {
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    let output = sb.run(&["run", "--", "dotenvx-no-such-command"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("failed to run command dotenvx-no-such-command"));
+}
+
 #[test]
 fn run_without_command_fails() {
     let sb = Sandbox::new();

@@ -2,6 +2,7 @@ use crate::commands::{default_dotenv_file, get_env_file_arg};
 use clap::ArgMatches;
 use dotenvx_rs::dotenvx;
 use std::env;
+use std::io::Write;
 use std::process::{Command, ExitStatus, Stdio};
 
 pub fn run_command(
@@ -101,18 +102,36 @@ fn run_command_with_dotenvx(
         }
     });
     let mut command = construct_command(command_name, command_args);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            eprintln!("DOTENV-CMD-500: failed to run command {command_name}: {e}");
-            return 1;
-        }
-    };
-    match child.wait() {
-        Ok(status) => get_exit_code(&status),
-        Err(e) => {
-            eprintln!("DOTENV-CMD-500: failed to wait for command {command_name}: {e}");
-            1
+    exec_command(&mut command, command_name)
+}
+
+/// Runs `command` in place of dotenvx and returns its exit code (review §3.10).
+///
+/// On Unix the dotenvx process is replaced with `exec`: the command keeps the PID, so signals
+/// sent to it (`docker stop` to PID 1, `kill`, Ctrl-C) reach the command itself, and its exit
+/// status, including death by a signal, is what the caller sees. This only returns when `exec`
+/// fails (command not found, not executable...).
+///
+/// Elsewhere the command is spawned and waited for.
+pub fn exec_command(command: &mut Command, command_name: &str) -> i32 {
+    // anything still buffered would be lost when the process image is replaced
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = command.exec();
+        eprintln!("DOTENV-CMD-500: failed to run command {command_name}: {e}");
+        1
+    }
+    #[cfg(not(unix))]
+    {
+        match command.spawn().and_then(|mut child| child.wait()) {
+            Ok(status) => get_exit_code(&status),
+            Err(e) => {
+                eprintln!("DOTENV-CMD-500: failed to run command {command_name}: {e}");
+                1
+            }
         }
     }
 }
@@ -127,20 +146,21 @@ fn env_var_reference(arg: &str) -> Option<&str> {
     crate::commands::is_valid_env_key(name).then_some(name)
 }
 
+/// Exit code for a finished child: its own code, or `128 + signal` when a signal killed it
+/// (the shell convention), returned to the caller instead of exiting here (review §3.10).
+#[cfg_attr(unix, allow(dead_code))]
 pub fn get_exit_code(status: &ExitStatus) -> i32 {
     if let Some(code) = status.code() {
-        code
-    } else {
-        // On Unix, process was terminated by signal
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            if let Some(signal) = status.signal() {
-                std::process::exit(128 + signal);
-            }
-        }
-        1
+        return code;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
 }
 
 /// construct std::process::Command with std io inherit
@@ -184,6 +204,12 @@ mod tests {
         assert_eq!(get_exit_code(&status), 0);
         let status = Command::new("sh").args(["-c", "exit 42"]).status().unwrap();
         assert_eq!(get_exit_code(&status), 42);
+        // killed by SIGTERM (15): 128 + 15, returned instead of exiting the test process
+        let status = Command::new("sh")
+            .args(["-c", "kill -TERM $$"])
+            .status()
+            .unwrap();
+        assert_eq!(get_exit_code(&status), 143);
     }
 
     #[test]
