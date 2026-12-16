@@ -2201,7 +2201,6 @@ fn run_falls_back_to_env_when_inferred_profile_file_is_missing() {
 }
 
 #[test]
-#[ignore = "known bug: review §3.2, rotate rewrites the env file with mode 0600"]
 fn rotate_keeps_env_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let sb = Sandbox::new();
@@ -2212,6 +2211,22 @@ fn rotate_keeps_env_file_permissions() {
     let mode = fs::metadata(sb.path(".env")).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
     assert_eq!(sb.ok(&["get", "API_TOKEN"]).trim(), r#"API_TOKEN="abc""#);
+}
+
+#[test]
+fn doctor_fix_keeps_env_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    let public_key = raw_value(&sb.read(".env"), "DOTENV_PUBLIC_KEY").unwrap();
+    // no front matter, so `doctor --fix` rewrites the file
+    sb.write(".env", &format!("DOTENV_PUBLIC_KEY=\"{public_key}\"\nFOO=bar\n"));
+    fs::set_permissions(sb.path(".env"), fs::Permissions::from_mode(0o644)).unwrap();
+    let output = sb.run(&["doctor", "--fix"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(sb.read(".env").starts_with("# ---\n# uuid: "));
+    let mode = fs::metadata(sb.path(".env")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
 }
 
 #[test]

@@ -1,10 +1,9 @@
-use crate::commands::crypt_util::write_file_atomic;
 use crate::commands::encrypt::add_or_replace_signature;
 use crate::commands::linter::lint;
 use crate::commands::model::{extract_front_matter, get_signature};
 use crate::commands::{
     entry_line_count, get_dotenvx_home, get_public_key_name_for_file, is_encrypted_value_text,
-    is_sensitive_key, list_env_files, split_assignment,
+    is_sensitive_key, list_env_files, split_assignment, write_env_file,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -161,7 +160,8 @@ fn fix_front_matter(file_name: &str, file_path: &Path, file_content: &str) {
             new_content.push('\n');
         }
     }
-    match write_file_atomic(file_path, new_content.as_bytes()) {
+    // keep the env file's permissions (review 3.2)
+    match write_env_file(file_path, new_content.as_bytes()) {
         Ok(()) => println!(
             "{}",
             format!("✔ metadata added to {file_name} with uuid: {env_file_uuid}").green()

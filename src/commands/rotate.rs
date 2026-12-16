@@ -1,10 +1,11 @@
-use crate::commands::crypt_util::{decrypt_env_item, encrypt_env_item, write_file_atomic};
+use crate::commands::crypt_util::{decrypt_env_item, encrypt_env_item};
 use crate::commands::model::{KeyPair, get_signature, sign_and_update_env_file_content};
 use crate::commands::{
     EcKeyPair, construct_env_file_header, dotenv_keys_files_for_env_file, get_env_file_arg,
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
     get_public_key_name_for_file, is_env_file_name, is_public_key_name, read_dotenv_file,
-    read_public_key_from_file, trim_private_key, write_key_pair, write_private_key_to_file,
+    read_public_key_from_file, trim_private_key, write_env_file, write_key_pair,
+    write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -82,7 +83,8 @@ fn rotate_env_file(env_file: &str, profile: &Option<String>) -> Result<(), Strin
     let key_pair = KeyPair::new(&new_pk, &new_sk, &file_profile);
     // persist the new private key before the file encrypted with it, so it can never be lost
     write_key_pair(&key_pair).map_err(|e| format!("failed to save the new private key: {e}"))?;
-    write_file_atomic(env_file, new_content.as_bytes()).map_err(|e| e.to_string())?;
+    // keep the env file's permissions, a group readable `.env` must stay readable (review 3.2)
+    write_env_file(env_file, new_content.as_bytes()).map_err(|e| e.to_string())?;
 
     let private_key_name = get_private_key_name_for_file(env_file);
     let (keys_files, held_old_key) =
