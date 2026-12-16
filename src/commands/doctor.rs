@@ -2,7 +2,7 @@ use crate::commands::encrypt::add_or_replace_signature;
 use crate::commands::linter::lint;
 use crate::commands::model::{extract_front_matter, get_signature};
 use crate::commands::{
-    entry_span, get_dotenvx_home, get_public_key_name_for_file, is_encrypted_value_text,
+    OrExit, entry_span, get_dotenvx_home, get_public_key_name_for_file, is_encrypted_value_text,
     is_sensitive_key, line_ending_of, list_env_files, split_assignment, split_lines,
     with_line_ending, write_env_file,
 };
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub fn doctor_command(command_matches: &ArgMatches) {
     let fix = command_matches.get_flag("fix");
     check_key_files_permissions();
-    let current_dir = current_dir().unwrap();
+    let current_dir = current_dir().or_exit("failed to read the current directory");
     let env_files = list_env_files(current_dir, 1, &None);
     for env_file in env_files {
         let file_name = env_file.file_name().to_str().unwrap();

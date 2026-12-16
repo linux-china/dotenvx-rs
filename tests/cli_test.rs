@@ -3388,3 +3388,35 @@ fn get_to_closed_pipe_does_not_panic() {
         );
     }
 }
+
+/// review §3.7: `diff`/`doctor` in a deleted working directory print an error and exit with 1
+/// instead of panicking on `current_dir().unwrap()`
+#[cfg(target_os = "linux")]
+#[test]
+fn diff_and_doctor_in_deleted_cwd_exit_with_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new();
+    for args in [&["diff", "A"][..], &["doctor"]] {
+        let gone = sb.path("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let gone_c = std::ffi::CString::new(gone.as_os_str().as_bytes()).unwrap();
+        let mut cmd = sb.command(args);
+        cmd.current_dir(&gone);
+        // remove the working directory in the child, after `chdir` and before `exec`
+        // SAFETY: `rmdir` is async-signal-safe, `gone_c` is allocated before the fork
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::rmdir(gone_c.as_ptr());
+                Ok(())
+            });
+        }
+        let output = cmd.output().unwrap();
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        assert!(
+            err.contains("failed to read the current directory"),
+            "{args:?}: {err}"
+        );
+    }
+}

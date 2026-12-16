@@ -1,5 +1,5 @@
 use crate::commands::crypt_util::decrypt_env_item;
-use crate::commands::{get_private_key_for_file, list_env_files, read_dotenv_file};
+use crate::commands::{OrExit, get_private_key_for_file, list_env_files, read_dotenv_file};
 use clap::ArgMatches;
 use comfy_table::Table;
 use dotenvx_rs::common::get_profile_name_from_file;
@@ -25,7 +25,7 @@ pub fn diff_command(command_matches: &ArgMatches) {
         eprintln!("No key names given.");
         std::process::exit(1);
     }
-    let current_dir = std::env::current_dir().unwrap();
+    let current_dir = std::env::current_dir().or_exit("failed to read the current directory");
     let entries = list_env_files(current_dir, 1, &None);
     if entries.is_empty() {
         eprintln!("No .env files found.");
