@@ -64,7 +64,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "get" | "set" | "encrypt" | "decrypt" => {
                 reset_profile(&mut raw_args);
             }
-            &_ => println!("Unknown command"),
+            // clap rejects unknown sub-commands, so this is only reached when a new
+            // sub-command is added to `build_global_keys_app` without a branch here
+            other => {
+                eprintln!("Error: unknown command '{other}'");
+                std::process::exit(1);
+            }
         }
     }
     run_dotenvx_command(&raw_args);
@@ -72,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_dotenvx_command(dotentvx_args: &Vec<String>) {
-    let mut command = std::process::Command::new("dotenvx");
+    let mut command = std::process::Command::new(dotenvx_executable());
     command
         .envs(env::vars())
         .stdin(Stdio::inherit())
@@ -87,6 +92,25 @@ fn run_dotenvx_command(dotentvx_args: &Vec<String>) {
         }
     };
     std::process::exit(exit_code);
+}
+
+/// The `dotenvx` next to the running `mkey` (both come from the same install, so the
+/// versions match), else `dotenvx` from `PATH`. The directory of `mkey` is looked up both
+/// as it was started (e.g. a symlink in `~/bin`) and after resolving symlinks.
+fn dotenvx_executable() -> std::path::PathBuf {
+    let file_name = format!("dotenvx{}", env::consts::EXE_SUFFIX);
+    if let Ok(exe) = env::current_exe() {
+        let resolved = std::fs::canonicalize(&exe).ok();
+        for mkey_path in std::iter::once(exe).chain(resolved) {
+            if let Some(dir) = mkey_path.parent() {
+                let candidate = dir.join(&file_name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    std::path::PathBuf::from("dotenvx")
 }
 
 /// exit code of the child, `128 + signal` when it was killed by a signal (Unix)

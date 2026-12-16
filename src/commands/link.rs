@@ -20,7 +20,7 @@ pub fn link_command(command_matches: &ArgMatches) {
     }
     println!(
         "{}",
-        format!("${command_name} created and linked to dotenvx executable").green()
+        format!("{command_name} created and linked to dotenvx executable").green()
     );
 }
 
