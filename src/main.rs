@@ -135,7 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "verify" => verify_command(command_matches, &profile),
             "keypair" | "kp" => keypair_command(command_matches, &profile),
             "ls" => ls_command(command_matches, &profile),
-            "link" => link_command(command_matches, &command_name),
+            "link" => link_command(command_matches),
             "get" => get_command(command_matches, &profile),
             "set" => set_command(command_matches, &profile),
             "del" => del_command(command_matches, &profile),
