@@ -22,6 +22,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // run the sub-commands
     let app = build_global_keys_app();
     let matches = app.get_matches();
+    // `-c` runs a command with the global credentials, not the `.env` of the current directory
+    if matches.get_many::<String>("command").is_some() {
+        reset_profile(&mut raw_args);
+        run_dotenvx_command(&raw_args);
+        return Ok(());
+    }
     if let Some((command, _)) = matches.subcommand() {
         match command {
             "ls" => {
@@ -71,20 +77,51 @@ fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     1
 }
 
+/// Point `-p/--profile` at the global profile (`g_` prefix), or add `-p g_default` when no
+/// profile is given (review §2.10).
+///
+/// Only the global options before the sub-command are looked at: after it `-p` is a flag of
+/// the sub-command (`set -p` is `--plain`), and after `--` or `-c/--command` it belongs to
+/// the command to run. `-p VALUE`, `-pVALUE`, `-p=VALUE`, `--profile VALUE` and
+/// `--profile=VALUE` are all recognized. A `-p` without a value is left to clap to report.
 fn reset_profile(raw_args: &mut Vec<String>) {
-    let profile_offset = raw_args
-        .iter()
-        .position(|x| *x == "-p" || *x == "--profile");
-    if let Some(offset) = profile_offset {
-        let profile_value = raw_args.get(offset + 1).cloned().unwrap_or_default();
-        if !profile_value.starts_with("g_") {
-            raw_args.remove(offset + 1); // Remove the profile value
-            raw_args.insert(offset + 1, format!("g_{profile_value}"));
+    let global_profile = |value: &str| {
+        if value.starts_with("g_") {
+            value.to_string()
+        } else {
+            format!("g_{value}")
         }
-    } else {
-        raw_args.insert(0, "-p".to_string());
-        raw_args.insert(1, "g_default".to_string());
+    };
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        match arg {
+            "-p" | "--profile" => {
+                if let Some(value) = raw_args.get(index + 1) {
+                    raw_args[index + 1] = global_profile(value);
+                }
+                return;
+            }
+            // the rest of the arguments are the command to run
+            "--" | "-c" | "--command" => break,
+            _ if arg.starts_with("--profile=") => {
+                raw_args[index] = format!("--profile={}", global_profile(&arg[10..]));
+                return;
+            }
+            _ if arg.starts_with("-p") => {
+                let value = arg[2..].strip_prefix('=').unwrap_or(&arg[2..]);
+                raw_args[index] = format!("-p{}", global_profile(value));
+                return;
+            }
+            // `-c...` with an attached value, e.g. `-cenv`
+            _ if arg.starts_with("-c") && !arg.starts_with("--") => break,
+            _ if arg.starts_with('-') => index += 1,
+            // the sub-command: its own `-p` (e.g. `set -p/--plain`) is not the profile
+            _ => break,
+        }
     }
+    raw_args.insert(0, "-p".to_string());
+    raw_args.insert(1, "g_default".to_string());
 }
 
 pub fn build_global_keys_app() -> Command {
@@ -278,6 +315,72 @@ mod tests {
         let mut raw_args = args(&["-p", "g_home", "decrypt"]);
         reset_profile(&mut raw_args);
         assert_eq!(raw_args, args(&["-p", "g_home", "decrypt"]));
+    }
+
+    #[test]
+    fn test_reset_profile_only_looks_at_global_options() {
+        // `set -p` is `--plain`, not the profile
+        let mut raw_args = args(&["set", "-p", "KEY", "value"]);
+        reset_profile(&mut raw_args);
+        assert_eq!(
+            raw_args,
+            args(&["-p", "g_default", "set", "-p", "KEY", "value"])
+        );
+        // a global profile together with `set -p`
+        let mut raw_args = args(&["-p", "work", "set", "-p", "KEY", "v"]);
+        reset_profile(&mut raw_args);
+        assert_eq!(raw_args, args(&["-p", "g_work", "set", "-p", "KEY", "v"]));
+        let mut raw_args = args(&["--no-color", "-p", "work", "get", "KEY"]);
+        reset_profile(&mut raw_args);
+        assert_eq!(
+            raw_args,
+            args(&["--no-color", "-p", "g_work", "get", "KEY"])
+        );
+    }
+
+    #[test]
+    fn test_reset_profile_attached_values() {
+        for (arg, expected) in [
+            ("--profile=work", "--profile=g_work"),
+            ("--profile=g_work", "--profile=g_work"),
+            ("-pwork", "-pg_work"),
+            ("-p=work", "-pg_work"),
+        ] {
+            let mut raw_args = args(&[arg, "get", "X"]);
+            reset_profile(&mut raw_args);
+            assert_eq!(raw_args, args(&[expected, "get", "X"]), "{arg}");
+        }
+    }
+
+    #[test]
+    fn test_reset_profile_ignores_args_of_the_command_to_run() {
+        // `-p` after `--` belongs to the command, and must not panic when it is the last one
+        let mut raw_args = args(&["run", "--", "echo", "-p"]);
+        reset_profile(&mut raw_args);
+        assert_eq!(
+            raw_args,
+            args(&["-p", "g_default", "run", "--", "echo", "-p"])
+        );
+        let mut raw_args = args(&["run", "--", "curl", "-p", "x"]);
+        reset_profile(&mut raw_args);
+        assert_eq!(
+            raw_args,
+            args(&["-p", "g_default", "run", "--", "curl", "-p", "x"])
+        );
+        // `-c` consumes the rest of the arguments
+        let mut raw_args = args(&["-c", "curl", "-p", "x"]);
+        reset_profile(&mut raw_args);
+        assert_eq!(
+            raw_args,
+            args(&["-p", "g_default", "-c", "curl", "-p", "x"])
+        );
+        let mut raw_args = args(&["-p", "work", "-c", "env"]);
+        reset_profile(&mut raw_args);
+        assert_eq!(raw_args, args(&["-p", "g_work", "-c", "env"]));
+        // a `-p` without a value is left as it is for clap to report
+        let mut raw_args = args(&["-p"]);
+        reset_profile(&mut raw_args);
+        assert_eq!(raw_args, args(&["-p"]));
     }
 
     #[test]
