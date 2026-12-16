@@ -5,6 +5,7 @@ use crate::commands::{get_dotenvx_home, get_public_key_name_for_file, is_public_
 use anyhow::anyhow;
 use chrono::{DateTime, Local};
 use dotenvx_rs::common::get_profile_name_from_file;
+use java_properties::PropertiesIter;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -90,6 +91,14 @@ impl DotenvxKeyStore {
     where
         F: FnOnce(&mut DotenvxKeyStore) -> anyhow::Result<(bool, R)>,
     {
+        let _lock = Self::lock_global()?;
+        Self::update_global_locked(update)
+    }
+
+    /// Take the exclusive lock of the global key store (`.env.keys.json.lock`), it is released
+    /// when the returned file is dropped. The lock is not reentrant: while holding it, use
+    /// `update_global_locked`, never `update_global`.
+    pub fn lock_global() -> anyhow::Result<fs::File> {
         let dotenvx_home = get_dotenvx_home();
         if !dotenvx_home.exists() {
             fs::create_dir_all(&dotenvx_home)?;
@@ -100,6 +109,14 @@ impl DotenvxKeyStore {
             .write(true)
             .open(dotenvx_home.join(".env.keys.json.lock"))?;
         lock_file.lock()?;
+        Ok(lock_file)
+    }
+
+    /// Same as `update_global`, for a caller that already holds `lock_global`.
+    pub fn update_global_locked<F, R>(update: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&mut DotenvxKeyStore) -> anyhow::Result<(bool, R)>,
+    {
         let mut key_store = Self::load_global_or_new()?;
         let (changed, result) = update(&mut key_store)?;
         if changed {
@@ -323,21 +340,20 @@ impl EnvFile {
             None
         };
         let metadata = extract_front_matter(&content);
-        if let Ok(entries) = read_dotenv_entries(&content) {
-            Ok(EnvFile {
-                name: name.to_string(),
-                source,
-                content,
-                profile,
-                metadata,
-                entries,
-            })
-        } else {
-            Err(std::io::Error::new(
+        let entries = read_env_entries(name, &content).map_err(|e| {
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "Failed to read dotenv entries",
-            ))
-        }
+                format!("Failed to read the entries of {name}: {e}"),
+            )
+        })?;
+        Ok(EnvFile {
+            name: name.to_string(),
+            source,
+            content,
+            profile,
+            metadata,
+            entries,
+        })
     }
 }
 
@@ -417,13 +433,32 @@ impl ApplicationProperties {
     }
 }
 
+/// Parse the entries of an env file by its format: `.properties` files with the properties
+/// parser (so `key: value` and `key value` lines are read), others with the dotenv parser.
+/// A parse error is returned instead of being skipped silently (review §3.11).
+pub fn read_env_entries(
+    name: &str,
+    content: &str,
+) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
+    if name.ends_with(".properties") {
+        let mut entries: HashMap<String, String> = HashMap::new();
+        PropertiesIter::new(Cursor::new(content.as_bytes())).read_into(|key, value| {
+            entries.insert(key, crate::commands::unquote_properties_value(value));
+        })?;
+        Ok(entries)
+    } else {
+        read_dotenv_entries(content)
+    }
+}
+
 pub fn read_dotenv_entries(
     content: &str,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let mut entries: HashMap<String, String> = HashMap::new();
     let reader = Cursor::new(content.as_bytes());
-    for (key, value) in dotenvx_rs::raw_env::from_read_iter(reader).flatten() {
-        entries.insert(key.clone(), value.clone());
+    for item in dotenvx_rs::raw_env::from_read_iter(reader) {
+        let (key, value) = item?;
+        entries.insert(key, value);
     }
     Ok(entries)
 }
@@ -743,6 +778,21 @@ mod tests {
         assert!(read(".env", "# ---\n# sign: abc\n# ---\nA=1\n").is_signed());
         assert!(!read(".env", "A=1\n# sign: abc\n").is_signed());
         assert!(!read(".env", "A=\"x # sign: y\"\n# note: # sign: here\n").is_signed());
+    }
+
+    #[test]
+    fn test_from_read_parses_properties_and_reports_errors() {
+        // review §3.11: `key: value` / `key value` lines of a .properties file are read
+        let content = "dotenv.public.key: pk\napp.name demo\napp.port=\"8080\"\n";
+        let env_file =
+            super::EnvFile::from_read("application.properties", None, content.as_bytes()).unwrap();
+        let entry = |key: &str| env_file.entries.get(key).cloned();
+        assert_eq!(entry("dotenv.public.key").as_deref(), Some("pk"));
+        assert_eq!(entry("app.name").as_deref(), Some("demo"));
+        assert_eq!(entry("app.port").as_deref(), Some("8080"));
+        assert_eq!(env_file.get_public_key().as_deref(), Some("pk"));
+        // a dotenv parse error is reported instead of skipped silently
+        assert!(super::EnvFile::from_read(".env", None, "A=1\nB=\"open\n".as_bytes()).is_err());
     }
 
     #[test]

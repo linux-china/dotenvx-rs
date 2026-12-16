@@ -135,13 +135,44 @@ pub fn write_key_pairs(key_pairs: &Vec<KeyPair>) -> anyhow::Result<()> {
 
 /// Decrypt the sealed key store and merge its keys into $HOME/.dotenvx/.env.keys.json
 pub fn merge_sealed_key_store(encrypted_file_path: &Path, password: &str) -> anyhow::Result<()> {
+    let _lock = DotenvxKeyStore::lock_global()?;
+    merge_sealed_key_store_locked(encrypted_file_path, password)
+}
+
+/// Same as `merge_sealed_key_store`, for a caller that already holds the key store lock.
+fn merge_sealed_key_store_locked(encrypted_file_path: &Path, password: &str) -> anyhow::Result<()> {
     let plain_bytes = crypt_util::decrypt_file_to_bytes(encrypted_file_path, password)?;
     let sealed_store = DotenvxKeyStore::from_json(&String::from_utf8(plain_bytes)?)?;
-    DotenvxKeyStore::update_global(|key_store| {
+    DotenvxKeyStore::update_global_locked(|key_store| {
         // always write: the json file may not exist yet after `--seal`
         key_store.merge(sealed_store);
         Ok((true, ()))
     })
+}
+
+/// Seal `$DOTENVX_DIR/.env.keys.json` into `.env.keys.json.aes`: merge the keys of an existing
+/// sealed store first, encrypt, then remove the plaintext. The whole process holds the key store
+/// lock, so a key written by another process (`write_key_pair`) can't land in the plaintext file
+/// between the encryption and the removal and be deleted with it (review §3.9).
+pub fn seal_key_store(
+    keys_file_path: &Path,
+    encrypted_file_path: &Path,
+    password: &str,
+) -> anyhow::Result<()> {
+    let _lock = DotenvxKeyStore::lock_global()?;
+    if encrypted_file_path.exists() {
+        merge_sealed_key_store_locked(encrypted_file_path, password).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot merge the existing {} ({e})",
+                encrypted_file_path.display()
+            )
+        })?;
+    }
+    // encrypt_file writes a temp file, fsyncs and verifies it before replacing the .aes file,
+    // so the plaintext is only removed once a readable sealed copy is on disk
+    crypt_util::encrypt_file(keys_file_path, encrypted_file_path, password)?;
+    fs::remove_file(keys_file_path)?;
+    Ok(())
 }
 
 /// Merge the content of a sealed `$HOME/.env.keys` into the current plaintext one.

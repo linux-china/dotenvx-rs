@@ -75,8 +75,23 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
     }
     let (new_lines, is_changed) =
         encrypt_content(&env_file, &file_content, entries, patterns.as_ref());
+    // use the exact public key name for this file, the same check as `update_env_file`, see review #4:
+    // a `DOTENV_PUBLIC_KEY_PROD` entry in `.env` must not count as `.env`'s own `DOTENV_PUBLIC_KEY`
+    let has_public_key = content_has_public_key_for_file(&file_content, &env_file);
+    // add the public key header when the file has none, also before signing an unchanged file and
+    // for `--stdout`, otherwise `verify` can't find the public key of a signed file (review §3.10)
+    let with_header = |body: &str| -> String {
+        if has_public_key {
+            body.to_string()
+        } else {
+            let public_key_name = get_public_key_name_for_file(&env_file);
+            construct_env_file_header(&public_key_name, &public_key, &None, &None)
+                + "\n"
+                + body
+        }
+    };
     if is_stdout {
-        let new_content = new_lines.join("\n");
+        let new_content = with_header(&new_lines.join("\n"));
         if is_sign_required {
             println!(
                 "{}",
@@ -92,22 +107,18 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         if !is_sign_required {
             println!("{}", format!("✔ no changes ({env_file})").green());
         } else {
-            let new_content = add_or_replace_signature(&env_file, &file_content).unwrap();
+            let new_content =
+                add_or_replace_signature(&env_file, &with_header(&file_content)).unwrap();
+            let new_content = if new_content.ends_with('\n') {
+                new_content
+            } else {
+                new_content + "\n"
+            };
             crate::commands::write_env_file(&env_file_path, new_content.as_bytes()).unwrap();
             println!("{}", format!("✔ sign added for ({env_file})").green());
         }
     } else {
-        // use the exact public key name for this file, the same check as `update_env_file`, see review #4:
-        // a `DOTENV_PUBLIC_KEY_PROD` entry in `.env` must not count as `.env`'s own `DOTENV_PUBLIC_KEY`
-        let public_key_name = get_public_key_name_for_file(&env_file);
-        let new_file_content = if content_has_public_key_for_file(&file_content, &env_file) {
-            new_lines.join("\n")
-        } else {
-            // add the public key header to the env file if it does not exist
-            construct_env_file_header(&public_key_name, &public_key, &None, &None)
-                + "\n"
-                + &new_lines.join("\n")
-        };
+        let new_file_content = with_header(&new_lines.join("\n"));
         if is_sign_required {
             // signing must be the last step before writing: the content is not changed afterward
             let signed = add_or_replace_signature(&env_file, &new_file_content).unwrap();

@@ -2,7 +2,7 @@ use crate::clap_app::build_dotenvx_app;
 use crate::commands::cloud::cloud_command;
 use crate::commands::completion::completion_command;
 use crate::commands::crypt_util::{
-    decrypt_file_to_bytes, encrypt_bytes_to_file, encrypt_file, write_file_atomic,
+    decrypt_file_to_bytes, encrypt_bytes_to_file, write_file_atomic,
 };
 use crate::commands::decrypt::decrypt_command;
 use crate::commands::del_cmd::del_command;
@@ -20,7 +20,9 @@ use crate::commands::run::{run_command, run_command_line};
 use crate::commands::set_cmd::set_command;
 use crate::commands::sync::sync_command;
 use crate::commands::verify::verify_command;
-use crate::commands::{get_dotenvx_home, merge_env_keys_text, merge_sealed_key_store};
+use crate::commands::{
+    get_dotenvx_home, merge_env_keys_text, merge_sealed_key_store, seal_key_store,
+};
 use crate::shims::{is_shim_command, run_shim};
 use clap::ArgMatches;
 use dotenvx_rs::common::get_profile_name_from_env;
@@ -218,21 +220,8 @@ fn encrypt_env_keys_file() -> bool {
     let keys_file_path = dotenvx_home.join(".env.keys.json");
     if keys_file_path.exists() {
         let encrypted_file_path = dotenvx_home.join(".env.keys.json.aes");
-        // a previous sealed key store exists: merge its keys first, otherwise they would be lost
-        if encrypted_file_path.exists() {
-            if let Err(e) = merge_sealed_key_store(&encrypted_file_path, &password) {
-                eprintln!(
-                    "Failed to merge the existing {} file: {e}. Nothing changed.",
-                    encrypted_file_path.display()
-                );
-                return false;
-            }
-        }
-        // encrypt_file writes a temp file, fsyncs and verifies it before replacing the .aes file,
-        // so the plaintext is only removed once a readable sealed copy is on disk
-        match encrypt_file(&keys_file_path, &encrypted_file_path, &password)
-            .and_then(|_| Ok(std::fs::remove_file(&keys_file_path)?))
-        {
+        // merge, encrypt and remove under the key store lock (review §3.9)
+        match seal_key_store(&keys_file_path, &encrypted_file_path, &password) {
             Ok(_) => println!(
                 "✔ Successfully encrypted the {} file to .env.keys.json.aes",
                 keys_file_path.display()
