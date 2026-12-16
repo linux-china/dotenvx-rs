@@ -1,5 +1,5 @@
 use crate::commands::crypt_util::{
-    decrypt_env_item, encrypt_env_item, sign_message, verify_signature,
+    decrypt_env_item, encrypt_env_item, sign_message, verify_signature, write_file_atomic,
 };
 use crate::commands::{get_dotenvx_home, get_public_key_name_for_file, is_public_key_name};
 use anyhow::anyhow;
@@ -159,35 +159,21 @@ impl DotenvxKeyStore {
         }
     }
 
-    /// Write the global key store atomically: write a 0600 temp file in the same directory, then rename.
+    /// Write the global key store atomically with [`write_file_atomic`]: a new 0600 temp file
+    /// `.env.keys.json.<pid>.<random>.tmp` in the same directory, fsynced, renamed over the
+    /// store, then the directory is fsynced (review §3.11).
     pub fn write(&self) -> anyhow::Result<()> {
         let dotenvx_home = get_dotenvx_home();
         if !dotenvx_home.exists() {
             fs::create_dir_all(&dotenvx_home)?;
         }
-        let env_keys_json_file = Self::global_path();
+        self.write_to(Self::global_path())
+    }
+
+    /// Write the key store as pretty json to `path` atomically, with 0600 permissions.
+    pub fn write_to<P: AsRef<Path>>(&self, path: P) -> anyhow::Result<()> {
         let file_content = serde_json::to_string_pretty(self)?;
-        let tmp_file = dotenvx_home.join(format!(".env.keys.json.{}.tmp", std::process::id()));
-        let write_result = (|| -> anyhow::Result<()> {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp_file)?;
-            std::io::Write::write_all(&mut file, file_content.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&tmp_file, &env_keys_json_file)?;
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_file);
-        }
-        write_result?;
-        crate::commands::restrict_file_permissions(&env_keys_json_file);
-        Ok(())
+        write_file_atomic(path, file_content.as_bytes())
     }
 }
 
@@ -650,6 +636,48 @@ mod tests {
         let reloaded = DotenvxKeyStore::from_json(&new_format).unwrap();
         assert_eq!(reloaded.metadata.get("uuid"), store.metadata.get("uuid"));
         assert_eq!(reloaded.find_private_key("pk1").as_deref(), Some("sk1"));
+    }
+
+    #[test]
+    fn test_key_store_write_to_is_atomic_and_private() {
+        let dir = std::env::temp_dir().join(format!(
+            "dotenvx-key-store-write-{}-{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env.keys.json");
+        // a leftover temp file from an older version (pid-only name) must not get in the way
+        let stale_tmp = dir.join(format!(".env.keys.json.{}.tmp", std::process::id()));
+        std::fs::write(&stale_tmp, "stale").unwrap();
+        let mut store = DotenvxKeyStore::new();
+        store
+            .keys
+            .insert("pk1".to_owned(), super::KeyPair::new("pk1", "sk1", &None));
+        store.write_to(&path).unwrap();
+        store.write_to(&path).unwrap();
+        let reloaded =
+            DotenvxKeyStore::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reloaded.find_private_key("pk1").as_deref(), Some("sk1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // no temp file of ours is left behind; the stale one is untouched
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let stale_name = stale_tmp
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(names, vec![".env.keys.json".to_owned(), stale_name]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
