@@ -165,7 +165,7 @@ pub fn write_key_pair(key_pair: &KeyPair) -> anyhow::Result<()> {
 }
 
 pub fn write_key_pairs(key_pairs: &Vec<KeyPair>) -> anyhow::Result<()> {
-    DotenvxKeyStore::update_global(|key_store| {
+    let written = DotenvxKeyStore::update_global(|key_store| {
         let mut is_changed = false;
         for key_pair in key_pairs {
             if !key_store.keys.contains_key(&key_pair.public_key) {
@@ -175,8 +175,37 @@ pub fn write_key_pairs(key_pairs: &Vec<KeyPair>) -> anyhow::Result<()> {
                     .insert(key_pair.public_key.clone(), key_pair.clone());
             }
         }
-        Ok((is_changed, ()))
-    })
+        Ok((is_changed, is_changed))
+    })?;
+    if written {
+        let store = DotenvxKeyStore::global_path();
+        if let Some(warning) = sealed_store_warning(&store, &sealed_key_store_path(&store)) {
+            eprintln!("{}", warning.yellow());
+        }
+    }
+    Ok(())
+}
+
+/// `$DOTENVX_DIR/.env.keys.json.aes`, the sealed copy of the key store at `store`.
+fn sealed_key_store_path(store: &Path) -> PathBuf {
+    let mut name = store.as_os_str().to_owned();
+    name.push(".aes");
+    PathBuf::from(name)
+}
+
+/// After `--seal` only `.env.keys.json.aes` is left, so a key written afterwards lands in a new
+/// plaintext `.env.keys.json`: say so instead of silently leaving private keys unsealed (review S3).
+/// Returns the warning when the sealed store exists next to the plaintext store just written.
+pub fn sealed_store_warning(store: &Path, sealed: &Path) -> Option<String> {
+    if !sealed.exists() {
+        return None;
+    }
+    Some(format!(
+        "Warning: the global key store is sealed ({}), but the new private key was written in plaintext to {}. \
+         Run `dotenvx --seal` again to merge it into the sealed store and remove the plaintext file.",
+        sealed.display(),
+        store.display()
+    ))
 }
 
 /// Decrypt the sealed key store and merge its keys into $HOME/.dotenvx/.env.keys.json
@@ -2442,6 +2471,21 @@ mod tests {
         .unwrap();
         assert_eq!(old_found, Some(old.get_sk_hex()));
         assert!(new_found);
+    }
+
+    #[test]
+    fn test_sealed_store_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join(".env.keys.json");
+        let sealed = sealed_key_store_path(&store);
+        assert_eq!(sealed, dir.path().join(".env.keys.json.aes"));
+        // not sealed: no warning
+        assert!(sealed_store_warning(&store, &sealed).is_none());
+        // sealed: a key written to the plaintext store is reported (review S3)
+        fs::write(&sealed, b"sealed").unwrap();
+        let warning = sealed_store_warning(&store, &sealed).unwrap();
+        assert!(warning.contains("dotenvx --seal"), "{warning}");
+        assert!(warning.contains(".env.keys.json.aes"), "{warning}");
     }
 
     #[test]
