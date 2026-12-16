@@ -5,7 +5,7 @@ use crate::commands::{
     get_private_key_for_file, get_private_key_for_public_key, get_public_key_from_text_file,
     is_encrypted_value_text, is_public_key_name, is_remote_env_file, properties_escape,
     public_key_names_for_file, read_content_from_dotenv_url, resign_env_file_if_signed,
-    split_assignment, std_output,
+    split_assignment, std_output, unquote_properties_value,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -272,11 +272,7 @@ fn parse_env_content_ordered(
     let mut entries: Vec<(String, String)> = Vec::new();
     if is_properties {
         PropertiesIter::new(Cursor::new(content.as_bytes())).read_into(|key, value| {
-            let value = match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-                Some(unquoted) => unquoted.to_string(),
-                None => value,
-            };
-            entries.push((key, value));
+            entries.push((key, unquote_properties_value(value)));
         })?;
     } else {
         for item in dotenvx_rs::raw_env::from_read_iter(Cursor::new(content.as_bytes())) {

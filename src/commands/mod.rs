@@ -177,6 +177,15 @@ pub fn merge_env_keys_text(current: &str, sealed: &str) -> (String, Vec<String>)
     (merged, conflicts)
 }
 
+/// Strip one pair of surrounding double quotes from a `.properties` value. A lone `"` is kept
+/// as written: it is no quoted value, and slicing it would panic (review §2.2).
+pub fn unquote_properties_value(value: String) -> String {
+    match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        Some(unquoted) => unquoted.to_string(),
+        None => value,
+    }
+}
+
 pub fn read_dotenv_file<P: AsRef<Path>>(
     path: P,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
@@ -186,13 +195,7 @@ pub fn read_dotenv_file<P: AsRef<Path>>(
         let f = File::open(path)?;
         let reader = BufReader::new(f);
         PropertiesIter::new(reader).read_into(|key, value| {
-            // trim double quote
-            let new_value = if value.starts_with('"') && value.ends_with('"') {
-                value[1..value.len() - 1].to_string()
-            } else {
-                value
-            };
-            entries.insert(key, new_value);
+            entries.insert(key, unquote_properties_value(value));
         })?;
     } else {
         for (key, value) in dotenvx_rs::raw_env::from_path_iter(path)?.flatten() {
@@ -1441,6 +1444,19 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_read_properties_lone_double_quote() {
+        // `a="` must not panic, and the entries after it must still be read (review §2.2)
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("application.properties");
+        fs::write(&file, "a=\"\nb=ok\nc=\"quoted\"\nd=\"\"\n").unwrap();
+        let entries = read_dotenv_file(&file).unwrap();
+        assert_eq!(entries.get("a").map(String::as_str), Some("\""));
+        assert_eq!(entries.get("b").map(String::as_str), Some("ok"));
+        assert_eq!(entries.get("c").map(String::as_str), Some("quoted"));
+        assert_eq!(entries.get("d").map(String::as_str), Some(""));
+    }
 
     #[test]
     fn test_compile_key_patterns() {
