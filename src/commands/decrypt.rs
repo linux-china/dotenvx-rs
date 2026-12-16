@@ -302,6 +302,19 @@ fn parse_env_content_ordered(
     Ok(entries)
 }
 
+/// The private key for `items`, the raw entries of `env_file` (a local path or a URL):
+/// a remote file uses the public key declared in its own content, see [`private_key_for_remote`].
+pub fn private_key_for_env_items(
+    env_file: &str,
+    items: &HashMap<String, String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if is_remote_env_file(env_file) {
+        private_key_for_remote(env_file, items)
+    } else {
+        get_private_key_for_file(env_file)
+    }
+}
+
 /// The private key of a remote env file: matched against the public key declared in the remote content,
 /// never against a local file with the same name (review 2.7).
 fn private_key_for_remote(

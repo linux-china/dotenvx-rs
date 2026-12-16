@@ -1,7 +1,7 @@
 use crate::commands::crypt_util::{decrypt_env_item, generate_totp_password};
-use crate::commands::decrypt::decrypt_env_entries;
+use crate::commands::decrypt::{decrypt_env_entries, private_key_for_env_items, read_env_items};
 use crate::commands::{
-    adjust_env_key, get_env_file_arg, get_private_key_for_file, read_dotenv_file, std_output,
+    adjust_env_key, get_env_file_arg, is_remote_env_file, read_dotenv_file, std_output,
 };
 use clap::ArgMatches;
 use std::collections::HashMap;
@@ -18,7 +18,26 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let mut decrypted_entries: HashMap<String, String> = HashMap::new();
     if let Some(key_name) = key_arg {
         let key_name = adjust_env_key(key_name, &env_file);
-        let private_key = get_private_key_for_file(&env_file);
+        // `get KEY <value>` decrypts the value from the command line, otherwise read the env file:
+        // a local file that exists but does not parse is an error, not a missing key (review §2.9),
+        // a remote file is fetched like `get -f URL` does (review §2.11)
+        let value_arg = command_matches.get_one::<String>("value");
+        let entries = if value_arg.is_some() {
+            HashMap::new()
+        } else if is_remote_env_file(&env_file) {
+            read_env_items(&env_file).unwrap_or_else(|e| {
+                eprintln!("Error: failed to read {env_file}: {e}");
+                std::process::exit(1);
+            })
+        } else if std::path::Path::new(&env_file).is_file() {
+            read_dotenv_file(&env_file).unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            })
+        } else {
+            HashMap::new()
+        };
+        let private_key = private_key_for_env_items(&env_file, &entries);
         // never print the ciphertext as if it were the value, see review #4
         let decrypt_value = |value: &String| -> String {
             if !value.starts_with("encrypted:") {
@@ -43,23 +62,9 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
                 }
             }
         };
-        // get the decrypted value from the command line arguments if provided
-        let plain_value = if let Some(value) = command_matches.get_one::<String>("value") {
+        let plain_value = if let Some(value) = value_arg {
             decrypt_value(value)
         } else {
-            // get key's value from the .env file
-            // a file that exists but does not parse is an error, not a missing key (review §2.9)
-            let entries = if std::path::Path::new(&env_file).is_file() {
-                match read_dotenv_file(&env_file) {
-                    Ok(entries) => entries,
-                    Err(e) => {
-                        eprintln!("Error: {e}");
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                HashMap::new()
-            };
             // a missing key is an error in every format, an empty value is not (review §2.10)
             match entries.get(&key_name) {
                 Some(value) => decrypt_value(value),

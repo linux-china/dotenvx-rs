@@ -1062,6 +1062,56 @@ fn decrypt_remote_env_file() {
     assert!(!stderr(&output).contains("panicked"), "{}", stderr(&output));
 }
 
+/// review §2.11: `get KEY -f URL` reads the remote file, like `get -f URL` does.
+#[test]
+fn get_key_from_remote_env_file() {
+    let remote = Sandbox::new();
+    remote.write(".env.keys", "");
+    remote.write(".env", "API_TOKEN=remote-secret\nPORT=8080\n");
+    remote.ok(&["encrypt"]);
+    let remote_private_key = raw_value(&remote.read(".env.keys"), "DOTENV_PRIVATE_KEY").unwrap();
+    let url = format!("{}/config/.env?token=abc", serve_http(remote.read(".env")));
+
+    // the local project has its own key pair and no API_TOKEN
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.ok(&["init"]);
+    let run = |args: &[&str]| {
+        sb.command(args)
+            .env("DOTENV_PRIVATE_KEY", &remote_private_key)
+            .env("NO_PROXY", "*")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&["get", "API_TOKEN", "-f", &url, "--format", "json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(parse_json(&stdout(&output))["API_TOKEN"], "remote-secret");
+
+    let output = run(&["get", "port", "-f", &url, "--format", "raw"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "8080");
+
+    // same values as `get -f URL` without a key
+    let output = run(&["get", "-f", &url, "--format", "json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(parse_json(&stdout(&output))["API_TOKEN"], "remote-secret");
+
+    let output = run(&["get", "MISSING", "-f", &url]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("not found"), "{}", stderr(&output));
+
+    // no matching private key: error, never the ciphertext
+    let output = sb.run(&["get", "API_TOKEN", "-f", &url]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(!stdout(&output).contains("encrypted:"), "{}", stdout(&output));
+    assert!(!stderr(&output).contains("panicked"), "{}", stderr(&output));
+}
+
 #[test]
 fn decrypt_properties_with_lone_quote_value_does_not_panic() {
     let sb = Sandbox::new();
