@@ -1182,6 +1182,13 @@ fn command_flag_runs_command_line_with_injected_variables() {
     assert_eq!(sb.ok(&["-c", "printf %s $API_TOKEN"]), "s3cr3t");
     // the command may also be given as several values
     assert_eq!(sb.ok(&["-c", "printf", "%s", "${API_TOKEN}"]), "s3cr3t");
+    // several values are the argv as given: spaces and quotes in them are kept (review §2.6)
+    assert_eq!(sb.ok(&["-c", "printf", "%s|", "a b", "c"]), "a b|c|");
+    assert_eq!(sb.ok(&["-c", "printf", "%s|", "it's"]), "it's|");
+    assert_eq!(
+        sb.ok(&["run", "--", "printf", "%s|", "a b", "c"]),
+        sb.ok(&["-c", "printf", "%s|", "a b", "c"])
+    );
     // with a profile
     sb.ok(&["-p", "prod", "set", "API_TOKEN", "prod-token"]);
     assert_eq!(

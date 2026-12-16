@@ -20,14 +20,22 @@ pub fn run_command(
 }
 
 pub fn run_command_line(global_matches: &ArgMatches, profile: &Option<String>) -> i32 {
-    // `-c` accepts one or more values: `-c "ls -la"` or `-c ls -la`
-    let command_line = global_matches
+    // `-c` accepts one or more values: `-c "ls -la"` or `-c ls -la`. Only a single value is a
+    // command line to split; several values are already the argv, and splitting them again
+    // would break arguments that contain spaces (review §2.6).
+    let values: Vec<String> = global_matches
         .get_many::<String>("command")
-        .map(|values| values.cloned().collect::<Vec<_>>().join(" "))
+        .map(|values| values.cloned().collect())
         .unwrap_or_default();
-    let Some(command_and_args) = shlex::split(&command_line) else {
-        eprintln!("Invalid command line (unbalanced quotes?): {command_line}");
-        return 1;
+    let command_and_args = match values.as_slice() {
+        [command_line] => match shlex::split(command_line) {
+            Some(command_and_args) => command_and_args,
+            None => {
+                eprintln!("Invalid command line (unbalanced quotes?): {command_line}");
+                return 1;
+            }
+        },
+        _ => values,
     };
     let Some((command_name, command_args)) = command_and_args.split_first() else {
         eprintln!("Please supply command to run");
