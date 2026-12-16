@@ -449,22 +449,40 @@ pub fn extract_front_matter(content: &str) -> HashMap<String, String> {
 
 #[allow(dead_code)]
 pub fn sign_available(env_file_content: &str) -> bool {
-    env_file_content
-        .lines()
-        .any(|line| line.starts_with("# sign:") || line.starts_with("#sign:"))
+    get_signature(env_file_content).is_some()
 }
 
-pub fn get_signature(env_file_content: &str) -> Option<String> {
-    // Find the signature line
-    for line in env_file_content.lines() {
-        if let Some(signature) = line
-            .strip_prefix("# sign:")
-            .or_else(|| line.strip_prefix("#sign:"))
-        {
-            return Some(signature.trim().to_string());
+fn is_front_matter_marker(line: &str) -> bool {
+    line.starts_with("# ---") || line.starts_with("#---")
+}
+
+/// Index of the signature line. The signature is only recognized inside the front matter
+/// (the leading comment block opened by `# ---`), where `update_signature` writes it:
+/// a `# sign:` line anywhere else, e.g. inside a multi-line quoted value, is ordinary content
+/// and stays part of the signed message, see review §1.3.
+fn signature_line_index(lines: &[&str]) -> Option<usize> {
+    if !lines.first().is_some_and(|line| is_front_matter_marker(line)) {
+        return None;
+    }
+    for (i, line) in lines.iter().enumerate().skip(1) {
+        // stop at the end marker, or at the first non-comment line if the end marker is missing
+        if is_front_matter_marker(line) || !line.starts_with('#') {
+            break;
+        }
+        if line.starts_with("# sign:") || line.starts_with("#sign:") {
+            return Some(i);
         }
     }
     None
+}
+
+pub fn get_signature(env_file_content: &str) -> Option<String> {
+    let lines = env_file_content.lines().collect::<Vec<_>>();
+    let line = lines[signature_line_index(&lines)?];
+    let signature = line
+        .strip_prefix("# sign:")
+        .or_else(|| line.strip_prefix("#sign:"))?;
+    Some(signature.trim().to_string())
 }
 
 #[allow(dead_code)]
@@ -479,14 +497,13 @@ pub fn is_sign_legal(env_file_content: &str, public_key: &str) -> anyhow::Result
     }
 }
 
+/// The signed message: the file content without its front matter signature line.
 pub fn remove_signature(env_file_content: &str) -> String {
-    // Remove lines starting with "#  --"
-    env_file_content
-        .lines() // Split into lines
-        .filter(|line| !line.starts_with("# sign:"))
-        .filter(|line| !line.starts_with("#sign:"))
-        .collect::<Vec<_>>() // Collect remaining lines into a Vec
-        .join("\n")
+    let mut lines = env_file_content.lines().collect::<Vec<_>>();
+    if let Some(idx) = signature_line_index(&lines) {
+        lines.remove(idx);
+    }
+    lines.join("\n")
 }
 
 pub fn construct_front_matter() -> String {
@@ -624,6 +641,33 @@ mod tests {
         assert!(!verify_signature(&pair.get_pk_hex(), &tampered, &signature).unwrap_or(false));
     }
 
+    /// a `# sign:` line injected into a multi-line value is content, not the signature (review §1.3)
+    #[test]
+    fn test_signature_injected_into_multiline_value() {
+        let pair = crate::commands::crypt_util::EcKeyPair::generate();
+        let content = "# ---\n# uuid: test\n# ---\n\nTOKEN=abc\nM_PLAIN=\"line1\nline2\"\n";
+        let signed = super::sign_and_update_env_file_content(&pair.get_sk_hex(), content).unwrap();
+        let signature = super::get_signature(&signed).unwrap();
+        assert!(
+            verify_signature(&pair.get_pk_hex(), &super::remove_signature(&signed), &signature)
+                .unwrap()
+        );
+        let tampered = signed.replace("line1\n", "line1\n# sign: injected\n");
+        assert_ne!(tampered, signed);
+        assert_eq!(super::get_signature(&tampered).as_deref(), Some(signature.as_str()));
+        let message = super::remove_signature(&tampered);
+        assert!(message.contains("# sign: injected"));
+        assert!(!verify_signature(&pair.get_pk_hex(), &message, &signature).unwrap_or(false));
+        // a `# sign:` line outside the front matter is never taken as the signature
+        let no_front_matter = "A=1\n# sign: abc\n";
+        assert_eq!(super::get_signature(no_front_matter), None);
+        assert_eq!(super::remove_signature(no_front_matter), "A=1\n# sign: abc");
+        // re-signing replaces only the front matter signature
+        let resigned = super::update_signature(&tampered, "second");
+        assert_eq!(super::get_signature(&resigned).as_deref(), Some("second"));
+        assert!(resigned.contains("# sign: injected"));
+    }
+
     #[test]
     #[ignore = "depends on the signature in the repository's .env being up to date"]
     fn test_verify_file_signature() {
@@ -674,14 +718,20 @@ mod tests {
     #[test]
     fn test_get_signature_prefix_variants() {
         assert_eq!(
-            super::get_signature("A=1\n# sign: abc\n").as_deref(),
+            super::get_signature("# ---\n# sign: abc\n# ---\nA=1\n").as_deref(),
             Some("abc")
         );
         assert_eq!(
-            super::get_signature("A=1\n#sign:abc\n").as_deref(),
+            super::get_signature("#---\n#sign:abc\n#---\nA=1\n").as_deref(),
             Some("abc")
         );
         assert_eq!(super::get_signature("A=1\n"), None);
+        // only the front matter carries the signature (review §1.3)
+        assert_eq!(super::get_signature("A=1\n# sign: abc\n"), None);
+        assert_eq!(
+            super::get_signature("# ---\n# uuid: x\n# ---\nA=1\n# sign: abc\n"),
+            None
+        );
     }
 
     #[test]
@@ -689,8 +739,9 @@ mod tests {
         let read = |name: &str, content: &str| {
             super::EnvFile::from_read(name, None, content.as_bytes()).unwrap()
         };
-        assert!(read(".env", "A=1\n#sign:abc\n").is_signed());
-        assert!(read(".env", "A=1\n# sign: abc\n").is_signed());
+        assert!(read(".env", "# ---\n#sign:abc\n# ---\nA=1\n").is_signed());
+        assert!(read(".env", "# ---\n# sign: abc\n# ---\nA=1\n").is_signed());
+        assert!(!read(".env", "A=1\n# sign: abc\n").is_signed());
         assert!(!read(".env", "A=\"x # sign: y\"\n# note: # sign: here\n").is_signed());
     }
 
