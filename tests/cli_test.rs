@@ -1329,6 +1329,39 @@ fn encrypt_sign_with_only_other_profile_public_key_stays_valid() {
     assert!(sb.ok(&["verify"]).contains("is valid"));
 }
 
+/// review §3.15: `verify` resolves the public key like `decrypt --verify` and `ls`: the only
+/// public key of the file is used when none matches the file name.
+#[test]
+fn verify_and_decrypt_verify_agree_on_single_other_profile_key() {
+    let sb = Sandbox::new();
+    sb.write(".env.prod", "DB_PASSWORD=prod-pass\n");
+    sb.ok(&["encrypt", "-f", ".env.prod", "--sign"]);
+    // same signed content under a name whose own key (`DOTENV_PUBLIC_KEY_STAGING`) is absent
+    sb.write(".env.staging", &sb.read(".env.prod"));
+    assert!(
+        sb.ok(&["verify", "-f", ".env.staging"])
+            .contains("is valid")
+    );
+    let out = sb.ok(&["decrypt", "-f", ".env.staging", "--verify"]);
+    assert!(out.contains("signature is valid"), "{out}");
+
+    // tampering is still detected through the fallback key
+    let tampered = format!("{}EXTRA=1\n", sb.read(".env.staging"));
+    sb.write(".env.staging", &tampered);
+    let output = sb.run(&["verify", "-f", ".env.staging"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("signature is invalid"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !sb.run(&["decrypt", "-f", ".env.staging", "--verify"])
+            .status
+            .success()
+    );
+}
+
 #[test]
 fn verify_fails_for_unsigned_or_missing_file() {
     let sb = Sandbox::new();

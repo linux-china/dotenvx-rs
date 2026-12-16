@@ -1,7 +1,7 @@
 use crate::commands::crypt_util::{
     decrypt_env_item, encrypt_env_item, sign_message, verify_signature, write_file_atomic,
 };
-use crate::commands::{get_dotenvx_home, get_public_key_name_for_file, is_public_key_name};
+use crate::commands::{get_dotenvx_home, is_public_key_name, public_key_names_for_file};
 use anyhow::anyhow;
 use chrono::{DateTime, Local};
 use dotenvx_rs::common::get_profile_name_from_file;
@@ -351,11 +351,15 @@ impl EnvFile {
     }
 
     /// Returns the public key matching this file's profile (e.g. `DOTENV_PUBLIC_KEY_PROD`
-    /// for `.env.prod`). Falls back to the only public key in the file; if the file holds
-    /// several public keys and none matches the profile, returns `None` instead of guessing.
+    /// for `.env.prod`, or its legacy name such as `DOTENV_PUBLIC_KEY_DEV.LOCAL`, review §1.2).
+    /// Falls back to the only public key in the file; if the file holds several public keys
+    /// and none matches the profile, returns `None` instead of guessing.
+    /// `verify`, `decrypt --verify` and `ls` all resolve the key here (review §3.15).
     pub fn get_public_key(&self) -> Option<String> {
-        let expected_name = get_public_key_name_for_file(&self.name);
-        if let Some(value) = self.entries.get(&expected_name) {
+        if let Some(value) = public_key_names_for_file(&self.name)
+            .iter()
+            .find_map(|name| self.entries.get(name))
+        {
             return Some(value.clone());
         }
         let mut public_keys = self
@@ -859,6 +863,12 @@ mod tests {
         assert_eq!(
             read(".env.test", single).get_public_key().as_deref(),
             Some("prod_key")
+        );
+        // review §3.15: the legacy name is the file's own key too, like `verify` accepted it
+        let legacy = "DOTENV_PUBLIC_KEY=default_key\nDOTENV_PUBLIC_KEY_DEV.LOCAL=legacy_key\n";
+        assert_eq!(
+            read(".env.dev.local", legacy).get_public_key().as_deref(),
+            Some("legacy_key")
         );
     }
 
