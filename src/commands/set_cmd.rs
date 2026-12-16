@@ -33,7 +33,7 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
             input_value = input.trim_end().to_string();
             if input_value.is_empty() {
                 eprintln!("Error: value cannot be empty when reading from stdin.");
-                return;
+                std::process::exit(1);
             }
         } else if command_matches.get_flag("clipboard") {
             if let Ok(mut clipboard) = Clipboard::new() {
@@ -56,7 +56,7 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
             Ok(key) if !key.trim().is_empty() => key.trim().to_string(),
             Ok(_) => {
                 eprintln!("Error: Key cannot be empty, please provide a key.");
-                return;
+                std::process::exit(1);
             }
             Err(e) => {
                 eprintln!("Error: failed to read key: {e}");
@@ -73,14 +73,14 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
     }
     if value.is_empty() {
         eprintln!("Error: Value cannot be empty, please provide a value.");
-        return;
+        std::process::exit(1);
     }
     let key = adjust_env_key(&key_arg, &env_file);
     if !validate_key_name(&key, &env_file) {
         eprintln!(
             "Invalid key name: '{key}'. Key names must start with a letter or underscore and can only contain letters, numbers, and underscores."
         );
-        return;
+        std::process::exit(1);
     }
     let is_stdout = command_matches.get_flag("stdout");
     // gofr reads `configs/.env*`: adjust the path before anything is computed from it

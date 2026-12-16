@@ -15,6 +15,18 @@ use std::fs;
 use std::fs::File;
 use std::io::BufReader;
 
+/// Get or create the public key of the env file, exit with 1 instead of panicking on failure,
+/// e.g. when the new private key can't be saved to a broken `.env.keys` (review §2.9).
+fn public_key_or_exit(env_file: &str) -> String {
+    match get_or_create_public_key_for_file(env_file) {
+        Ok(public_key) => public_key,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let env_file = get_env_file_arg(command_matches, profile);
     let env_keys = command_matches.get_many::<String>("keys");
@@ -33,14 +45,23 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let env_file_path = std::path::PathBuf::from(&env_file);
     if !env_file_path.exists() {
         // create default env file if it does not exist
-        let public_key = get_or_create_public_key_for_file(&env_file).unwrap();
+        let public_key = public_key_or_exit(&env_file);
         println!("'{env_file}' does not exist, creating a new file with public key.");
-        write_public_key_to_file(&env_file_path, &public_key).unwrap();
+        if let Err(e) = write_public_key_to_file(&env_file_path, &public_key) {
+            eprintln!("Error: failed to write the public key to {env_file}: {e}");
+            std::process::exit(1);
+        }
         return;
     }
-    let file_content = fs::read_to_string(&env_file_path).unwrap();
+    let file_content = match fs::read_to_string(&env_file_path) {
+        Ok(content) => content,
+        Err(e) => {
+            eprintln!("Error: failed to read {env_file}: {e}");
+            std::process::exit(1);
+        }
+    };
     // resolve the public key only once for the whole command
-    let public_key = get_or_create_public_key_for_file(&env_file).unwrap();
+    let public_key = public_key_or_exit(&env_file);
     let entries = match encrypt_env_entries(&env_file, &public_key) {
         Ok(entries) => entries,
         Err(e) => {

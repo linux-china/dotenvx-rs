@@ -49,7 +49,10 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         }
         // decrypt normal text file if not .env or .properties file
         if !file_name.starts_with(".env") && !file_name.ends_with(".properties") {
-            decrypt_normal_text_file(&env_file);
+            if let Err(e) = decrypt_normal_text_file(&env_file) {
+                eprintln!("{}", format!("✘ {e}").red());
+                std::process::exit(1);
+            }
             return;
         }
     }
@@ -356,42 +359,44 @@ fn verify_signature(env_file_path: &str) {
     );
 }
 
-fn decrypt_normal_text_file(text_file_path: &str) {
-    if let Some(public_key) = get_public_key_from_text_file(text_file_path) {
-        let profile_name = get_profile_name_from_file(text_file_path);
-        if let Ok(private_key) =
-            get_private_key_for_public_key(&public_key, &profile_name, Some(text_file_path))
-        {
-            if let Ok(file_content) = fs::read_to_string(text_file_path) {
-                file_content.lines().for_each(|line| {
-                    if line.contains("encrypted:") {
-                        let parts: Vec<&str> = line.splitn(2, "encrypted:").collect();
-                        let parts2 = parts[1];
-                        let values: Vec<&str> = parts2
-                            .splitn(2, [' ', '\'', '"', '<', '>'].as_slice())
-                            .collect();
-                        let encrypted_value = values[0];
-                        if let Ok(plain_value) = decrypt_env_item(&private_key, encrypted_value) {
-                            println!(
-                                "{}",
-                                line.replace(&format!("encrypted:{encrypted_value}"), &plain_value)
-                            );
-                        } else {
-                            println!("{line}")
-                        }
-                    } else {
-                        println!("{line}");
-                    }
-                })
+/// Print the text file with its `encrypted:` values decrypted. Any failure (no public key, no
+/// private key, unreadable file or a value that can't be decrypted) is returned as an error, so
+/// the command exits with 1 (review §2.9).
+fn decrypt_normal_text_file(text_file_path: &str) -> Result<(), String> {
+    let public_key = get_public_key_from_text_file(text_file_path)
+        .ok_or_else(|| format!("Failed to get public key from the text file: {text_file_path}"))?;
+    let profile_name = get_profile_name_from_file(text_file_path);
+    let private_key =
+        get_private_key_for_public_key(&public_key, &profile_name, Some(text_file_path))
+            .map_err(|_| format!("Failed to get private key for the public key: {public_key}"))?;
+    let file_content = fs::read_to_string(text_file_path)
+        .map_err(|e| format!("Failed to read the text file: {text_file_path}: {e}"))?;
+    let mut failed = 0;
+    for line in file_content.lines() {
+        if let Some((_, rest)) = line.split_once("encrypted:") {
+            let encrypted_value = rest
+                .split([' ', '\'', '"', '<', '>'])
+                .next()
+                .unwrap_or_default();
+            if let Ok(plain_value) = decrypt_env_item(&private_key, encrypted_value) {
+                println!(
+                    "{}",
+                    line.replace(&format!("encrypted:{encrypted_value}"), &plain_value)
+                );
             } else {
-                eprintln!("Failed to read the text file: {text_file_path}");
+                failed += 1;
+                println!("{line}")
             }
         } else {
-            eprintln!("Failed to get private key for the public key: {public_key}");
+            println!("{line}");
         }
-    } else {
-        eprintln!("Failed to get public key from the text file: {text_file_path}");
     }
+    if failed > 0 {
+        return Err(format!(
+            "Failed to decrypt {failed} value(s) in {text_file_path}, please check the private key."
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -417,6 +422,7 @@ mod tests {
 
     #[test]
     fn decrypt_text_file() {
-        super::decrypt_normal_text_file("tests/demo.xml");
+        // result depends on the keys available on the machine, only check it does not panic
+        let _ = super::decrypt_normal_text_file("tests/demo.xml");
     }
 }

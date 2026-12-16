@@ -58,7 +58,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|s| s.to_str().unwrap())
             .collect::<Vec<&str>>();
         if dotenvx_args.contains(&"run") {
-            let matches = app.try_get_matches_from(dotenvx_args).unwrap();
+            // invalid arguments (e.g. `run --bad -- cmd`): print clap's error and exit with 2, never panic
+            let matches = app
+                .try_get_matches_from(dotenvx_args)
+                .unwrap_or_else(|e| e.exit());
             let command_matches = matches.subcommand_matches("run").unwrap();
             let profile = get_profile(&matches);
             let command_args = raw_args[delegate_command_index + 1..]
@@ -79,12 +82,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // seal/unseal $HOME/.env.keys file
+    // any failure exits with 1 so scripts can detect it (review §2.9)
     if matches.get_flag("seal") {
-        encrypt_env_keys_file();
-        return Ok(());
+        std::process::exit(if encrypt_env_keys_file() { 0 } else { 1 });
     } else if matches.get_flag("unseal") {
-        decrypt_env_keys_file();
-        return Ok(());
+        std::process::exit(if decrypt_env_keys_file() { 0 } else { 1 });
     }
     // check if the --profile flag is set
     let profile = get_profile(&matches);
@@ -113,7 +115,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "doctor" => doctor_command(command_matches),
             "cloud" => cloud_command(command_matches),
             "completion" => completion_command(command_matches),
-            &_ => println!("Unknown command"),
+            // `dotenvx run` without `-- command`: nothing to run
+            "run" => std::process::exit(run_command(&[], command_matches, &profile)),
+            &_ => {
+                eprintln!("Unknown command: {command}");
+                std::process::exit(1);
+            }
         }
     }
     Ok(())
@@ -168,16 +175,32 @@ fn normalize_pretty_print_arg(raw_args: &mut [OsString]) {
     }
 }
 
-fn encrypt_env_keys_file() {
-    let password = rpassword::prompt_password("Your password: ").unwrap();
+/// Read a password from the terminal, `None` (with an error printed) when it can't be read.
+fn prompt_password(prompt: &str) -> Option<String> {
+    match rpassword::prompt_password(prompt) {
+        Ok(password) => Some(password),
+        Err(e) => {
+            eprintln!("Failed to read the password: {e}");
+            None
+        }
+    }
+}
+
+/// Seal the key files, returns `false` when anything failed.
+fn encrypt_env_keys_file() -> bool {
+    let Some(password) = prompt_password("Your password: ") else {
+        return false;
+    };
     if password.trim().is_empty() {
         eprintln!("Password must not be empty. Nothing changed.");
-        return;
+        return false;
     }
-    let password_confirm = rpassword::prompt_password("Password again: ").unwrap();
+    let Some(password_confirm) = prompt_password("Password again: ") else {
+        return false;
+    };
     if password != password_confirm {
         eprintln!("Passwords do not match. Please try again.");
-        return;
+        return false;
     }
     let home_dir = dirs::home_dir().unwrap();
     // encrypt the $HOME/.env.keys file to $HOME/.env.keys.aes
@@ -186,7 +209,7 @@ fn encrypt_env_keys_file() {
         let encrypted_file_path = home_dir.join(".env.keys.aes");
         if let Err(e) = seal_env_keys(&keys_file_path, &encrypted_file_path, &password) {
             eprintln!("Failed to encrypt the $HOME/.env.keys file: {e}. Nothing changed.");
-            return;
+            return false;
         }
         println!("✔ Successfully encrypted the $HOME/.env.keys file to .env.keys.aes");
     }
@@ -202,7 +225,7 @@ fn encrypt_env_keys_file() {
                     "Failed to merge the existing {} file: {e}. Nothing changed.",
                     encrypted_file_path.display()
                 );
-                return;
+                return false;
             }
         }
         // encrypt_file writes a temp file, fsyncs and verifies it before replacing the .aes file,
@@ -214,12 +237,16 @@ fn encrypt_env_keys_file() {
                 "✔ Successfully encrypted the {} file to .env.keys.json.aes",
                 keys_file_path.display()
             ),
-            Err(e) => eprintln!(
-                "Failed to encrypt the {} file: {e}. Please check your password and try again.",
-                keys_file_path.display()
-            ),
+            Err(e) => {
+                eprintln!(
+                    "Failed to encrypt the {} file: {e}. Please check your password and try again.",
+                    keys_file_path.display()
+                );
+                return false;
+            }
         }
     }
+    true
 }
 
 /// Seal `$HOME/.env.keys` into `$HOME/.env.keys.aes`, merging the keys of an existing
@@ -256,21 +283,28 @@ fn warn_env_keys_conflicts(conflicts: &[String]) {
     }
 }
 
-fn decrypt_env_keys_file() {
-    let password = rpassword::prompt_password("Your password: ").unwrap();
+/// Unseal the key files, returns `false` when anything failed.
+fn decrypt_env_keys_file() -> bool {
+    let Some(password) = prompt_password("Your password: ") else {
+        return false;
+    };
     if password.is_empty() {
         eprintln!("Password must not be empty.");
-        return;
+        return false;
     }
+    let mut succeeded = true;
     let home_dir = dirs::home_dir().unwrap();
     let encrypted_file_path = home_dir.join(".env.keys.aes");
     if encrypted_file_path.exists() {
         let keys_file_path = home_dir.join(".env.keys");
         match unseal_env_keys(&encrypted_file_path, &keys_file_path, &password) {
             Ok(_) => println!("✔ Successfully decrypted the .env.keys.aes file to $HOME/.env.keys"),
-            Err(e) => eprintln!(
-                "Failed to decrypt the $HOME/.env.keys.aes file: {e}. Please check your password and try again."
-            ),
+            Err(e) => {
+                eprintln!(
+                    "Failed to decrypt the $HOME/.env.keys.aes file: {e}. Please check your password and try again."
+                );
+                succeeded = false;
+            }
         }
     }
     let encrypted_file_path = get_dotenvx_home().join(".env.keys.json.aes");
@@ -281,12 +315,16 @@ fn decrypt_env_keys_file() {
                 "✔ Successfully decrypted the {} file to .env.keys.json",
                 encrypted_file_path.display()
             ),
-            Err(e) => eprintln!(
-                "Failed to decrypt the {} file: {e}. Please check your password and try again.",
-                encrypted_file_path.display()
-            ),
+            Err(e) => {
+                eprintln!(
+                    "Failed to decrypt the {} file: {e}. Please check your password and try again.",
+                    encrypted_file_path.display()
+                );
+                succeeded = false;
+            }
         }
     }
+    succeeded
 }
 
 /// Restore `$HOME/.env.keys` from `$HOME/.env.keys.aes`. When `$HOME/.env.keys` already exists

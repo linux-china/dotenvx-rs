@@ -82,6 +82,7 @@ pub fn signup_command(_command_matches: &ArgMatches) {
         )
     } else {
         eprintln!("Registration failed.");
+        std::process::exit(1);
     }
 }
 

@@ -36,7 +36,7 @@ pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
         if let Ok(file_content) = fs::read_to_string(&env_file) {
             if is_public_key_included(&file_content) {
                 eprintln!("The .env file already exists and contains a public key: {env_file}");
-                return;
+                std::process::exit(1);
             }
         }
     }
@@ -138,6 +138,7 @@ fn create_global_env_keys(profile: &Option<String>) {
         let private_key_name = get_private_key_name(profile);
         if file_content.contains(&format!("{private_key_name}=")) {
             eprintln!("{} already exists.", private_key_name.red());
+            std::process::exit(1);
         } else {
             let kp = EcKeyPair::generate();
             let private_key = kp.get_sk_hex();

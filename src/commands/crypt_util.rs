@@ -112,11 +112,13 @@ pub fn decrypt_value(profile: &Option<String>, encrypted_value: &str) {
                 "{}",
                 "Failed to decrypt the value, please check the private key and profile.".red()
             );
+            std::process::exit(1);
         }
     } else {
         eprintln!("{}",
                   "Private key not found, please check the DOTENV_PRIVATE_KEY environment variable or '.env.key' file.".red()
         );
+        std::process::exit(1);
     }
 }
 

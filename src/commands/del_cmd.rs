@@ -11,7 +11,7 @@ pub fn del_command(command_matches: &ArgMatches, profile: &Option<String>) {
     // `remove_key_entries` handles both `.env` and `.properties`, see review #27
     if !env_file.contains(".env") && !env_file.ends_with(".properties") {
         eprintln!("Error: only .env and .properties files are supported");
-        return;
+        std::process::exit(1);
     }
     let key_arg = command_matches
         .get_one::<String>("key")
@@ -21,7 +21,7 @@ pub fn del_command(command_matches: &ArgMatches, profile: &Option<String>) {
         eprintln!(
             "Invalid key name: '{key}'. Key names must start with a letter or underscore and can only contain letters, numbers, and underscores."
         );
-        return;
+        std::process::exit(1);
     }
     let env_file_exists = Path::new(&env_file).exists();
     let mut env_file_content = String::new();
@@ -39,6 +39,7 @@ pub fn del_command(command_matches: &ArgMatches, profile: &Option<String>) {
         println!("{key} deleted from {env_file}");
     } else {
         eprintln!("Key '{key}' not found in {env_file}");
+        std::process::exit(1);
     }
 }
 

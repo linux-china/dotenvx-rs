@@ -1675,6 +1675,82 @@ fn errors_exit_with_non_zero_code() {
     assert!(!sb.run(&["lint"]).status.success());
 }
 
+/// review §2.9: failure paths that used to only print an error must exit with a non-zero code
+#[test]
+fn failure_paths_exit_with_non_zero_code() {
+    let sb = Sandbox::new();
+    let code = |args: &[&str]| sb.run(args).status.code();
+    sb.ok(&["init"]);
+    // init: the env file already has a public key / the global key already exists
+    assert_eq!(code(&["init"]), Some(1));
+    sb.ok(&["init", "--global"]);
+    assert_eq!(code(&["init", "--global"]), Some(1));
+    // decrypt a single value that can't be decrypted
+    assert_eq!(code(&["decrypt", "encrypted:bad"]), Some(1));
+    // del: missing key, invalid key name, unsupported file type
+    assert_eq!(code(&["del", "NOPE"]), Some(1));
+    assert_eq!(code(&["del", "1KEY"]), Some(1));
+    assert_eq!(code(&["del", "-f", "x.txt", "KEY"]), Some(1));
+    // set: invalid key name, empty value, empty value from stdin
+    assert_eq!(code(&["set", "1KEY", "v"]), Some(1));
+    assert_eq!(code(&["set", "KEY", ""]), Some(1));
+    assert_eq!(
+        sb.run_with_stdin(&["set", "KEY", "-"], "\n").status.code(),
+        Some(1)
+    );
+    // a text file whose encrypted value can't be decrypted: still printed, but exit 1
+    sb.ok(&["set", "SECRET", "hello"]);
+    let env = sb.read(".env");
+    let public_key = raw_value(&env, "DOTENV_PUBLIC_KEY").unwrap();
+    let encrypted = raw_value(&env, "SECRET").unwrap();
+    sb.write(
+        "a.xml",
+        &format!("<!-- DOTENV_PUBLIC_KEY=\"{public_key}\" -->\n<a>{encrypted}</a>\n"),
+    );
+    assert!(sb.ok(&["decrypt", "-f", "a.xml"]).contains("<a>hello</a>"));
+    sb.write(
+        "b.xml",
+        &format!("<!-- DOTENV_PUBLIC_KEY=\"{public_key}\" -->\n<b>encrypted:zzzz</b>\n"),
+    );
+    let output = sb.run(&["decrypt", "-f", "b.xml"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("Failed to decrypt 1 value(s)"));
+    // a text file without a public key
+    sb.write("c.xml", "<c>encrypted:zzzz</c>\n");
+    assert_eq!(code(&["decrypt", "-f", "c.xml"]), Some(1));
+    // `run` without `-- command`
+    assert_eq!(code(&["run"]), Some(1));
+    // invalid `run` arguments: clap's usage error (exit 2) instead of a panic (101)
+    let output = sb.run(&["run", "--bad", "--", "true"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!stderr(&output).contains("panicked"), "{}", stderr(&output));
+    // --seal/--unseal without a terminal to read the password from: an error, not a panic
+    for flag in ["--seal", "--unseal"] {
+        let output = sb.run(&[flag]);
+        assert_eq!(output.status.code(), Some(1), "{flag}: {}", stderr(&output));
+    }
+}
+
+/// review §1.2 / §2.9: a new private key that can't be saved to a broken `.env.keys`
+/// makes `encrypt` exit with 1 (it used to panic), and `.env.keys` is restored
+#[test]
+fn encrypt_exits_with_error_when_private_key_cannot_be_saved() {
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "DOTENV_PRIVATE_KEY=\"x\"\nBROKEN=\"abc");
+    let before = sb.read(".env.keys");
+    for exists in [true, false] {
+        if exists {
+            sb.write(".env.prod", "A=1\n");
+        } else {
+            fs::remove_file(sb.path(".env.prod")).unwrap();
+        }
+        let output = sb.run(&["encrypt", "-f", ".env.prod"]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(!stderr(&output).contains("panicked"), "{}", stderr(&output));
+        assert_eq!(sb.read(".env.keys"), before);
+    }
+}
+
 #[test]
 fn init_gofr_checks_public_key_of_configs_env() {
     // review §2.5: the existing-public-key check must look at `configs/.env`, the file gofr uses
