@@ -19,6 +19,32 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 use walkdir::DirEntry;
 
+/// Print `Error: {message}` and exit 1. The CLI uses it instead of `unwrap()`: a panic aborts
+/// with exit code 134 in release builds (`panic = "abort"`), see review §2.1.
+pub fn exit_with_error(message: impl std::fmt::Display) -> ! {
+    eprintln!("{}", format!("Error: {message}").red());
+    std::process::exit(1);
+}
+
+/// `result.or_exit("failed to write .env")` prints `Error: failed to write .env: {error}` and exits 1
+/// on error (review §2.1).
+pub trait OrExit<T> {
+    fn or_exit(self, context: impl std::fmt::Display) -> T;
+}
+
+impl<T, E: std::fmt::Display> OrExit<T> for Result<T, E> {
+    fn or_exit(self, context: impl std::fmt::Display) -> T {
+        self.unwrap_or_else(|e| exit_with_error(format!("{context}: {e}")))
+    }
+}
+
+/// The UTF-8 file name of `path`, an error for `..`, `/` or a non UTF-8 name (review §2.1).
+pub fn file_name_of(path: &Path) -> Result<&str, String> {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("{} is not a file path", path.display()))
+}
+
 pub mod crypt_util;
 pub mod decrypt;
 pub mod del_cmd;
@@ -43,7 +69,23 @@ pub mod link;
 pub mod linter;
 pub mod sync;
 
-pub use dotenvx_rs::common::{get_dotenvx_home, get_private_key_name};
+pub use dotenvx_rs::common::get_private_key_name;
+
+/// The global dotenvx store directory (`$DOTENVX_DIR` or `$HOME/.dotenvx`); exits 1 with an
+/// error instead of panicking when the home directory is unknown (review §2.1).
+pub fn get_dotenvx_home() -> PathBuf {
+    dotenvx_rs::common::try_get_dotenvx_home().unwrap_or_else(|| {
+        exit_with_error(
+            "the home directory is unknown, set DOTENVX_DIR to the dotenvx store directory",
+        )
+    })
+}
+
+/// The home directory; exits 1 with an error instead of panicking when it is unknown (review §2.1).
+pub fn home_dir_or_exit() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| exit_with_error("the home directory is unknown, set the HOME variable"))
+}
 
 pub fn is_sensitive_key(key_name: &str) -> bool {
     let encrypted_patterns = [
@@ -221,7 +263,7 @@ pub fn read_dotenv_file<P: AsRef<Path>>(
     path: P,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let mut entries: HashMap<String, String> = HashMap::new();
-    let file_name = path.as_ref().file_name().and_then(|s| s.to_str()).unwrap();
+    let file_name = file_name_of(path.as_ref())?;
     if file_name.ends_with(".properties") {
         let f = File::open(path)?;
         let reader = BufReader::new(f);
@@ -590,12 +632,13 @@ pub fn create_env_file<P: AsRef<Path>>(
     group: &Option<String>,
     name: &Option<String>,
 ) {
-    let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
+    let display = env_file.as_ref().display();
+    let file_name = file_name_of(env_file.as_ref()).unwrap_or_else(|e| exit_with_error(e));
     let env_pub_key_name = get_public_key_name_for_file(file_name);
     let header_text = if file_name.ends_with(".properties") && env_file.as_ref().exists() {
         let mut app_name: Option<String> = name.clone();
         let mut app_group: Option<String> = group.clone();
-        let f = File::open(&env_file).unwrap();
+        let f = File::open(&env_file).or_exit(format!("failed to open {display}"));
         let reader = BufReader::new(f);
         PropertiesIter::new(reader)
             .read_into(|key, value| {
@@ -605,16 +648,18 @@ pub fn create_env_file<P: AsRef<Path>>(
                     app_group = Some(value);
                 }
             })
-            .unwrap();
+            .or_exit(format!("failed to read {display}"));
         construct_env_file_header(&env_pub_key_name, public_key, &app_group, &app_name)
     } else {
         construct_env_file_header(&env_pub_key_name, public_key, group, name)
     };
     if env_file.as_ref().exists() {
-        let file_content = fs::read_to_string(&env_file).unwrap();
+        let file_content =
+            fs::read_to_string(&env_file).or_exit(format!("failed to read {display}"));
         if !content_has_public_key_for_file(&file_content, file_name) {
             let file_content = format!("{}\n{}", header_text.trim(), file_content);
-            write_env_file(&env_file, file_content.as_bytes()).unwrap();
+            write_env_file(&env_file, file_content.as_bytes())
+                .or_exit(format!("failed to write {display}"));
             println!(
                 "{}",
                 format!("✔ A new public key added in {file_name} file").green()
@@ -629,23 +674,26 @@ pub fn create_env_file<P: AsRef<Path>>(
         // create parent directory if it does not exist
         if let Some(parent_dir) = env_file.as_ref().parent() {
             if !parent_dir.exists() {
-                fs::create_dir_all(parent_dir).unwrap();
+                fs::create_dir_all(parent_dir)
+                    .or_exit(format!("failed to create {}", parent_dir.display()));
             }
         }
         if file_content.ends_with("\n") {
-            write_env_file(&env_file, file_content.trim_start().as_bytes()).unwrap();
+            write_env_file(&env_file, file_content.trim_start().as_bytes())
+                .or_exit(format!("failed to write {display}"));
         } else {
             write_env_file(
                 &env_file,
                 format!("{}\n", file_content.trim_start()).as_bytes(),
             )
-            .unwrap();
+            .or_exit(format!("failed to write {display}"));
         }
     }
 }
 
 pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &str) {
-    let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
+    let display = env_file.as_ref().display();
+    let file_name = file_name_of(env_file.as_ref()).unwrap_or_else(|e| exit_with_error(e));
     if (file_name.ends_with(".properties") || file_name.starts_with(".env"))
         && !content_has_public_key_for_file(content, file_name)
     {
@@ -665,12 +713,13 @@ pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &
         };
         let header = with_line_ending(header.trim(), nl);
         let new_content = format!("{header}{nl}{body}{newline}");
-        write_env_file(&env_file, new_content).unwrap();
+        write_env_file(&env_file, new_content).or_exit(format!("failed to write {display}"));
     } else if content.ends_with("\n") {
-        write_env_file(&env_file, content).unwrap();
+        write_env_file(&env_file, content).or_exit(format!("failed to write {display}"));
     } else {
         let nl = line_ending_of(content);
-        write_env_file(&env_file, format!("{content}{nl}")).unwrap();
+        write_env_file(&env_file, format!("{content}{nl}"))
+            .or_exit(format!("failed to write {display}"));
     }
 }
 
@@ -1021,7 +1070,7 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
     public_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let public_key_short = public_key.chars().take(8).collect::<String>();
-    let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
+    let file_name = file_name_of(env_file.as_ref())?;
     // `.properties` files use `dotenv.public.key.x`, not `DOTENV_PUBLIC_KEY_X` (review §2.8)
     let env_pub_key_name = get_public_key_name_for_file(file_name);
     let header_text = construct_env_file_header(&env_pub_key_name, public_key, &None, &None);
@@ -1034,7 +1083,7 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
         );
         return Ok(());
     } else {
-        let env_file_content = fs::read_to_string(&env_file).unwrap();
+        let env_file_content = fs::read_to_string(&env_file)?;
         // a key under the legacy name (`DOTENV_PUBLIC_KEY_DEV.LOCAL`) is updated and renamed in place
         let existing_key_name = public_key_names_for_file(file_name)
             .into_iter()
@@ -1120,12 +1169,7 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
     let keys_file_uuid = uuid::Uuid::now_v7().to_string();
     let private_key_value = &key_pair.private_key;
     let private_key_short = private_key_value.chars().take(6).collect::<String>();
-    let file_name = env_keys_file
-        .as_ref()
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let file_name = file_name_of(env_keys_file.as_ref())?;
     // file does not exist, and we create it
     if !env_keys_file.as_ref().exists() {
         let file_content = format!(
@@ -1160,7 +1204,7 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
             .unwrap_or_else(|| Path::new("."));
         append_to_ignores(keys_dir, file_name);
     } else {
-        let env_keys_content = fs::read_to_string(&env_keys_file).unwrap();
+        let env_keys_content = fs::read_to_string(&env_keys_file)?;
         let existing_private_key = get_key_value_in_content(&env_keys_content, private_key_name);
         // no key in the file, we add it
         if existing_private_key.is_none() {
@@ -1209,7 +1253,7 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
             }
             if let Some(parent_dir) = env_keys_file.as_ref().parent() {
                 if !parent_dir.exists() {
-                    fs::create_dir_all(parent_dir).unwrap();
+                    fs::create_dir_all(parent_dir)?;
                 }
             }
             write_private_file(&env_keys_file, new_content.as_bytes())?;
@@ -1257,6 +1301,10 @@ pub fn get_env_file_arg(command_matches: &ArgMatches, profile: &Option<String>) 
         .flatten();
     // specified .env file argument takes precedence
     if let Some(env_file) = env_file_arg {
+        // `-f ..` or `-f /` names no file: fail before any key or file gets created (review §2.1)
+        if let Err(e) = file_name_of(Path::new(env_file)) {
+            exit_with_error(e);
+        }
         return env_file.clone();
     }
     let dotenv_file = default_dotenv_file(profile);

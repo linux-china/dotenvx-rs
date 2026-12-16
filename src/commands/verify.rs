@@ -16,7 +16,13 @@ pub fn verify_command(command_matches: &ArgMatches, profile: &Option<String>) {
         }
         if let Some(signature) = get_signature(&file_content) {
             // resolve the public key name by the file name, not by the CLI `-p` profile, see review #7
-            let entries = read_dotenv_file(env_file_path).unwrap();
+            let entries = match read_dotenv_file(&env_file_path) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    eprintln!("Failed to read the .env file ({env_file}): {e}");
+                    std::process::exit(1);
+                }
+            };
             // the legacy name (`DOTENV_PUBLIC_KEY_DEV.LOCAL`) is accepted too, review §1.2
             let public_key = public_key_names_for_file(&env_file)
                 .iter()

@@ -19,7 +19,15 @@ use std::io::BufReader;
 /// e.g. when the new private key can't be saved to a broken `.env.keys` (review §2.9).
 fn public_key_or_exit(env_file: &str) -> String {
     match get_or_create_public_key_for_file(env_file) {
-        Ok(public_key) => public_key,
+        // a malformed key (e.g. `dotenv.public.key=abc`) is reported before encrypting anything,
+        // with the file it came from (review §2.1)
+        Ok(public_key) => {
+            if let Err(e) = encrypt_env_item(&public_key, "") {
+                eprintln!("Error: invalid public key in {env_file} ({public_key}): {e}");
+                std::process::exit(1);
+            }
+            public_key
+        }
         Err(e) => {
             eprintln!("Error: {e}");
             std::process::exit(1);
@@ -267,15 +275,23 @@ pub fn encrypt_env_entries(
     if env_file.ends_with(".properties") {
         let f = File::open(env_file)?;
         let reader = BufReader::new(f);
+        // `read_into` takes no fallible callback: keep the first encryption error (e.g. an invalid
+        // `dotenv.public.key`) and return it after the loop instead of panicking (review §2.1)
+        let mut encrypt_error: Option<Box<dyn std::error::Error>> = None;
         PropertiesIter::new(reader).read_into(|key, value| {
+            if encrypt_error.is_some() {
+                return;
+            }
             // strip the surrounding quotes like the read side (`read_dotenv_file`), otherwise
             // `db.password="secret"` would be encrypted as `"secret"` (review §2.3)
             let value = unquote_properties_value(value);
             if !value.starts_with("encrypted:") {
                 // same (case-insensitive) rule as `set`, `sync` and `doctor`, see review #24
                 if is_sensitive_key(&key) {
-                    let encrypted_text = encrypt_env_item(public_key, &value).unwrap();
-                    entries.push((key, encrypted_text));
+                    match encrypt_env_item(public_key, &value) {
+                        Ok(encrypted_text) => entries.push((key, encrypted_text)),
+                        Err(e) => encrypt_error = Some(e),
+                    }
                 } else {
                     entries.push((key, value));
                 }
@@ -283,6 +299,9 @@ pub fn encrypt_env_entries(
                 entries.push((key, value));
             }
         })?;
+        if let Some(e) = encrypt_error {
+            return Err(e);
+        }
     } else {
         for item in dotenvx_rs::raw_env::from_path_iter(env_file)? {
             let (key, value) = &item?;

@@ -17,11 +17,22 @@ pub fn decode_base64_lenient(value: &str) -> Result<Vec<u8>, base64ct::Error> {
 }
 
 /// Directory of the global dotenvx store: `$DOTENVX_DIR` if set, otherwise `$HOME/.dotenvx`.
-pub fn get_dotenvx_home() -> PathBuf {
+/// `None` when `DOTENVX_DIR` is unset and the home directory can't be determined (review §2.1).
+pub fn try_get_dotenvx_home() -> Option<PathBuf> {
     if let Ok(dotenvx_dir) = env::var("DOTENVX_DIR") {
-        return PathBuf::from(dotenvx_dir);
+        return Some(PathBuf::from(dotenvx_dir));
     }
-    dirs::home_dir().unwrap().join(".dotenvx")
+    dirs::home_dir().map(|home| home.join(".dotenvx"))
+}
+
+/// Directory of the global dotenvx store: `$DOTENVX_DIR` if set, otherwise `$HOME/.dotenvx`.
+///
+/// # Panics
+/// When `DOTENVX_DIR` is unset and the home directory can't be determined, use
+/// [`try_get_dotenvx_home`] to handle that case.
+pub fn get_dotenvx_home() -> PathBuf {
+    try_get_dotenvx_home()
+        .expect("the home directory is unknown, set DOTENVX_DIR to the dotenvx store directory")
 }
 
 /// Profile name from the first of `NODE_ENV`, `RUN_ENV`, `APP_ENV`, `SPRING_PROFILES_ACTIVE`,
@@ -80,7 +91,8 @@ pub fn get_profile_name_from_file(env_file: &str) -> Option<String> {
 }
 
 pub fn find_dotenv_keys_file() -> Option<PathBuf> {
-    let current_dir = env::current_dir().unwrap();
+    // the current directory may have been removed: no `.env.keys` then, never a panic (review §2.1)
+    let current_dir = env::current_dir().ok()?;
     find_dotenv_keys_file_by_path(&current_dir)
 }
 
@@ -229,9 +241,10 @@ pub fn read_private_key_from_keys_file(keys_file: &Path, key_name: &str) -> Opti
     })?
 }
 
-/// The global key store `$DOTENVX_DIR/.env.keys.json` (default `$HOME/.dotenvx/.env.keys.json`).
-pub fn global_key_store_path() -> PathBuf {
-    get_dotenvx_home().join(".env.keys.json")
+/// The global key store `$DOTENVX_DIR/.env.keys.json` (default `$HOME/.dotenvx/.env.keys.json`),
+/// `None` when the home directory is unknown (review §2.1).
+pub fn global_key_store_path() -> Option<PathBuf> {
+    try_get_dotenvx_home().map(|home| home.join(".env.keys.json"))
 }
 
 /// Key store on a USB disk, used as a read-only fallback of the global key store.
@@ -281,14 +294,11 @@ pub fn find_private_key_in_key_store_json(json_text: &str, public_key: &str) -> 
 
 /// Find the private key of `public_key` in the global key store, then in the key store on a USB disk.
 pub fn find_private_key_in_global_store(public_key: &str) -> Option<String> {
-    [
-        Some(global_key_store_path()),
-        find_key_store_from_usb_disk(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|path| std::fs::read_to_string(path).ok())
-    .find_map(|json_text| find_private_key_in_key_store_json(&json_text, public_key))
+    [global_key_store_path(), find_key_store_from_usb_disk()]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .find_map(|json_text| find_private_key_in_key_store_json(&json_text, public_key))
 }
 
 /// Find the private key, shared by the CLI and the library (`run`, shims). Lookup order:

@@ -21,7 +21,8 @@ use crate::commands::set_cmd::set_command;
 use crate::commands::sync::sync_command;
 use crate::commands::verify::verify_command;
 use crate::commands::{
-    get_dotenvx_home, merge_env_keys_text, merge_sealed_key_store, seal_key_store,
+    exit_with_error, get_dotenvx_home, home_dir_or_exit, merge_env_keys_text,
+    merge_sealed_key_store, seal_key_store,
 };
 use crate::shims::{is_shim_command, run_shim};
 use clap::ArgMatches;
@@ -33,11 +34,30 @@ mod clap_app;
 pub mod commands;
 pub mod shims;
 
+/// The arguments as UTF-8 strings; a non UTF-8 argument is reported and exits 1 instead of
+/// panicking (review §2.1).
+fn utf8_args(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| {
+            arg.to_str().map(str::to_owned).unwrap_or_else(|| {
+                exit_with_error(format!(
+                    "argument {} is not valid UTF-8",
+                    arg.to_string_lossy()
+                ))
+            })
+        })
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = build_dotenvx_app();
     let mut raw_args: Vec<OsString> = env::args_os().collect();
     // get the command name
-    let mut command_name = raw_args[0].clone().to_str().unwrap().to_owned();
+    // the program name only selects a shim: a lossy conversion is enough (review §2.1)
+    let mut command_name = raw_args
+        .first()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .unwrap_or_default();
     if command_name.contains('/') || command_name.contains('\\') {
         if let Some(pos) = command_name.rfind(['/', '\\']) {
             command_name = command_name[pos + 1..].to_string();
@@ -45,33 +65,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // check if the command is a shim command
     if is_shim_command(command_name.as_str()) {
-        let command_args = raw_args[1..]
-            .iter()
-            .map(|s| s.to_str().unwrap().to_string())
-            .collect::<Vec<String>>();
+        let command_args = utf8_args(&raw_args[1..]);
         let exist_code = run_shim(&command_name, &command_args);
         std::process::exit(exist_code);
     }
     let delegate_command_index = raw_args.iter().position(|arg| arg == "--").unwrap_or(0);
     // check if the run sub-command is present
     if delegate_command_index > 0 {
-        let dotenvx_args = raw_args[0..delegate_command_index]
+        let dotenvx_args = utf8_args(&raw_args[0..delegate_command_index]);
+        let dotenvx_args = dotenvx_args
             .iter()
-            .map(|s| s.to_str().unwrap())
+            .map(String::as_str)
             .collect::<Vec<&str>>();
         if dotenvx_args.contains(&"run") {
             // invalid arguments (e.g. `run --bad -- cmd`): print clap's error and exit with 2, never panic
             let matches = app
+                .clone()
                 .try_get_matches_from(dotenvx_args)
                 .unwrap_or_else(|e| e.exit());
-            let command_matches = matches.subcommand_matches("run").unwrap();
-            let profile = get_profile(&matches);
-            let command_args = raw_args[delegate_command_index + 1..]
-                .iter()
-                .map(|s| s.to_str().unwrap().to_string())
-                .collect::<Vec<String>>();
-            let exit_code = run_command(&command_args, command_matches, &profile);
-            std::process::exit(exit_code);
+            // `run` may only be an argument of another sub-command: then parse all arguments below
+            if let Some(command_matches) = matches.subcommand_matches("run") {
+                let profile = get_profile(&matches);
+                let command_args = utf8_args(&raw_args[delegate_command_index + 1..]);
+                let exit_code = run_command(&command_args, command_matches, &profile);
+                std::process::exit(exit_code);
+            }
         }
     }
     // check "-pp" for decryption to be compatible with python-dotenvx
@@ -204,7 +222,7 @@ fn encrypt_env_keys_file() -> bool {
         eprintln!("Passwords do not match. Please try again.");
         return false;
     }
-    let home_dir = dirs::home_dir().unwrap();
+    let home_dir = home_dir_or_exit();
     // encrypt the $HOME/.env.keys file to $HOME/.env.keys.aes
     let keys_file_path = home_dir.join(".env.keys");
     if keys_file_path.exists() {
@@ -282,7 +300,7 @@ fn decrypt_env_keys_file() -> bool {
         return false;
     }
     let mut succeeded = true;
-    let home_dir = dirs::home_dir().unwrap();
+    let home_dir = home_dir_or_exit();
     let encrypted_file_path = home_dir.join(".env.keys.aes");
     if encrypted_file_path.exists() {
         let keys_file_path = home_dir.join(".env.keys");

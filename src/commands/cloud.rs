@@ -2,7 +2,7 @@ use crate::commands::crypt_util::{EcKeyPair, encrypt_env_item};
 use crate::commands::dotenvx_cloud::find_dotenvx_cloud_key_pair;
 use crate::commands::model::KeyPair;
 use crate::commands::{
-    create_env_file, crypt_util, dotenvx_cloud, get_dotenvx_home, write_key_pair,
+    OrExit, create_env_file, crypt_util, dotenvx_cloud, get_dotenvx_home, write_key_pair,
 };
 use clap::ArgMatches;
 
@@ -30,9 +30,10 @@ pub fn cloud_command(command_matches: &ArgMatches) {
 }
 
 pub fn signup_command(_command_matches: &ArgMatches) {
-    let nick = rprompt::prompt_reply("Nick: ").unwrap();
-    let email = rprompt::prompt_reply("Email: ").unwrap();
-    let phone = rprompt::prompt_reply("Phone: ").unwrap();
+    // without a TTY (or on EOF) the prompts fail: report it and exit 1, never panic (review §2.1)
+    let nick = rprompt::prompt_reply("Nick: ").or_exit("failed to read the nick");
+    let email = rprompt::prompt_reply("Email: ").or_exit("failed to read the email");
+    let phone = rprompt::prompt_reply("Phone: ").or_exit("failed to read the phone");
     if nick.is_empty() || email.is_empty() || phone.is_empty() {
         eprintln!("Nick, email and phone are required.");
         std::process::exit(1);
@@ -48,10 +49,11 @@ pub fn signup_command(_command_matches: &ArgMatches) {
             &Some("dotenvx-cloud".to_owned()),
             &Some("g_dotenvx".to_owned()),
         );
-        write_key_pair(&key_pair).unwrap();
+        write_key_pair(&key_pair).or_exit("failed to write the global key store");
         key_pair
     };
-    let private_key_bytes = hex::decode(&key_pair.private_key).unwrap();
+    let private_key_bytes = hex::decode(&key_pair.private_key)
+        .or_exit("invalid private key of the dotenvx cloud key pair");
     let private_key_sha256 = crypt_util::sha256(&private_key_bytes);
     if let Ok(result) = dotenvx_cloud::register(
         &key_pair.public_key,
@@ -69,9 +71,11 @@ pub fn signup_command(_command_matches: &ArgMatches) {
             "EMAIL",
             email,
             "PASSWORD",
-            encrypt_env_item(&key_pair.public_key, &result.password).unwrap(),
+            encrypt_env_item(&key_pair.public_key, &result.password)
+                .or_exit("failed to encrypt the password"),
             "TOTP_URL",
-            encrypt_env_item(&key_pair.public_key, &result.totp_url).unwrap(),
+            encrypt_env_item(&key_pair.public_key, &result.totp_url)
+                .or_exit("failed to encrypt the TOTP URL"),
         );
         create_env_file(
             env_file,

@@ -5,7 +5,19 @@ use std::process::Stdio;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut raw_args: Vec<String> = env::args().skip(1).collect();
+    // a non UTF-8 argument is reported and exits 1, `env::args()` would panic (review §2.1)
+    let mut raw_args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string().unwrap_or_else(|arg| {
+                eprintln!(
+                    "Error: argument {} is not valid UTF-8",
+                    arg.to_string_lossy()
+                );
+                std::process::exit(1);
+            })
+        })
+        .collect();
     let delegate_command_index = raw_args.iter().position(|arg| arg == "--").unwrap_or(0);
     // check if the run sub-command is present
     if delegate_command_index > 0 {
@@ -31,8 +43,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((command, _)) = matches.subcommand() {
         match command {
             "ls" => {
-                let dotenvx_home = dotenvx_rs::common::get_dotenvx_home();
-                raw_args.push(dotenvx_home.to_str().unwrap().to_owned());
+                let Some(dotenvx_home) = dotenvx_rs::common::try_get_dotenvx_home() else {
+                    eprintln!("Error: the home directory is unknown, set DOTENVX_DIR");
+                    std::process::exit(1);
+                };
+                raw_args.push(dotenvx_home.to_string_lossy().into_owned());
             }
             "get" | "set" | "encrypt" | "decrypt" => {
                 reset_profile(&mut raw_args);

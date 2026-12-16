@@ -1776,6 +1776,74 @@ fn failure_paths_exit_with_non_zero_code() {
     }
 }
 
+/// review §2.1: these failures used to panic on an `unwrap()` (exit 134 with `panic = "abort"`),
+/// they now print an error and exit with 1
+#[test]
+fn unwrap_failures_exit_with_error_instead_of_panic() {
+    let sb = Sandbox::new();
+    let assert_error = |output: Output, what: &str| {
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{what}: {err}");
+        assert!(!err.contains("panicked"), "{what}: {err}");
+        assert!(err.contains("Error"), "{what}: {err}");
+    };
+    // a malformed public key in `.properties` / `.env`
+    sb.write(
+        "app.properties",
+        "dotenv.public.key=abc\ndb.password=secret\n",
+    );
+    assert_error(
+        sb.run(&["encrypt", "-f", "app.properties"]),
+        "properties public key",
+    );
+    assert!(sb.read("app.properties").contains("db.password=secret"));
+    sb.write(".env.bad", "DOTENV_PUBLIC_KEY_BAD=abc\nA=secret\n");
+    assert_error(sb.run(&["encrypt", "-f", ".env.bad"]), ".env public key");
+    // `encrypt --sign` without the private key of the (valid) public key
+    let public_key = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    sb.write(
+        ".env",
+        &format!("DOTENV_PUBLIC_KEY=\"{public_key}\"\nA=1\n"),
+    );
+    assert_error(sb.run(&["encrypt", "--sign"]), "encrypt --sign");
+    // `-f` naming no file
+    for args in [
+        &["set", "A", "1", "-f", ".."][..],
+        &["set", "A", "1", "-f", "/"],
+        &["encrypt", "-f", ".."],
+        &["decrypt", "-f", ".."],
+        &["get", "A", "-f", ".."],
+    ] {
+        assert_error(sb.run(args), &format!("{args:?}"));
+    }
+    assert!(
+        !sb.path(".env.keys").exists(),
+        "no key may be created for `-f ..`"
+    );
+    // `keypair --import` without a terminal to prompt on
+    assert_error(sb.run(&["keypair", "--import"]), "keypair --import");
+}
+
+/// review §2.1: a non UTF-8 argument of `run -- cmd` is reported instead of panicking
+#[cfg(unix)]
+#[test]
+fn run_with_non_utf8_argument_exits_with_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new();
+    sb.write(".env", "A=1\n");
+    let bad = OsStr::from_bytes(b"\xff");
+    let output = sb
+        .command([OsStr::new("run"), OsStr::new("--"), OsStr::new("echo"), bad])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("not valid UTF-8"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// review §1.2 / §2.9: a new private key that can't be saved to a broken `.env.keys`
 /// makes `encrypt` exit with 1 (it used to panic), and `.env.keys` is restored
 #[test]
