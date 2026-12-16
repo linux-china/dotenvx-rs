@@ -707,9 +707,9 @@ fn get_duckdb_args_from(vars: &[(String, String)]) -> Vec<String> {
             && let Some(sql) = duck_obj.to_sql()
         {
             if duck_obj.obj_type == "secret" {
-                println!("{} secret of '{}' created.", "✔ ".green(), duck_obj.name);
+                eprintln!("{} secret of '{}' created.", "✔ ".green(), duck_obj.name);
             } else if duck_obj.obj_type == "attach" {
-                println!("{} database of '{}' attached.", "✔ ".green(), duck_obj.name);
+                eprintln!("{} database of '{}' attached.", "✔ ".green(), duck_obj.name);
             }
             args.push("--cmd".to_string());
             args.push(sql);
