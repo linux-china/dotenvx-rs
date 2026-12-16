@@ -903,8 +903,8 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let public_key_short = public_key.chars().take(8).collect::<String>();
     let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
-    let profile_name = get_profile_name_from_file(file_name);
-    let env_pub_key_name = get_public_key_name(&profile_name);
+    // `.properties` files use `dotenv.public.key.x`, not `DOTENV_PUBLIC_KEY_X` (review §2.8)
+    let env_pub_key_name = get_public_key_name_for_file(file_name);
     let header_text = construct_env_file_header(&env_pub_key_name, public_key, &None, &None);
     // file does not exist, and we create it
     if !env_file.as_ref().exists() {
@@ -919,9 +919,12 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
         // a key under the legacy name (`DOTENV_PUBLIC_KEY_DEV.LOCAL`) is updated and renamed in place
         let existing_key_name = public_key_names_for_file(file_name)
             .into_iter()
-            .find(|name| get_key_value_in_content(&env_file_content, name).is_some())
+            .find(|name| {
+                get_key_value_in_file_content(&env_file_content, file_name, name).is_some()
+            })
             .unwrap_or_else(|| env_pub_key_name.clone());
-        let existing_public_key = get_key_value_in_content(&env_file_content, &existing_key_name);
+        let existing_public_key =
+            get_key_value_in_file_content(&env_file_content, file_name, &existing_key_name);
         if existing_public_key.is_none() {
             let file_content = format!("{}\n{}", header_text.trim(), env_file_content);
             write_env_file(&env_file, file_content.as_bytes())?;
@@ -930,8 +933,19 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
             // update existing public key
             let mut new_content = String::new();
             for line in env_file_content.lines() {
-                if line_has_key(line, &existing_key_name) {
-                    new_content.push_str(&format!("{env_pub_key_name}=\"{public_key}\"\n"));
+                if line_defines_key(file_name, line, &existing_key_name) {
+                    // keep the indentation or comment prefix (`# `, `<!-- `) of embedded pairs
+                    let prefix = line
+                        .find(existing_key_name.as_str())
+                        .map_or("", |i| &line[..i]);
+                    let suffix = if file_name.ends_with(".xml") {
+                        " -->"
+                    } else {
+                        ""
+                    };
+                    new_content.push_str(&format!(
+                        "{prefix}{env_pub_key_name}=\"{public_key}\"{suffix}\n"
+                    ));
                 } else {
                     new_content.push_str(line);
                     new_content.push('\n');
@@ -1189,9 +1203,26 @@ pub fn public_key_names_for_file(env_file: &str) -> Vec<String> {
 
 /// Whether `content` declares the file's own public key, under its current or legacy name.
 pub fn content_has_public_key_for_file(content: &str, env_file: &str) -> bool {
-    public_key_names_for_file(env_file)
-        .iter()
-        .any(|name| content_has_key(content, name))
+    public_key_names_for_file(env_file).iter().any(|name| {
+        content
+            .lines()
+            .any(|line| line_defines_key(env_file, line, name))
+    })
+}
+
+/// Value of `key` in `content`, the line is matched by the file type of `env_file`:
+/// `.properties` accepts `K=v`, `K: v` and `K v` (review §2.8).
+fn get_key_value_in_file_content(content: &str, env_file: &str, key: &str) -> Option<String> {
+    content
+        .lines()
+        .find(|line| line_defines_key(env_file, line, key))
+        .map(|line| {
+            let value = split_assignment(env_file, strip_embedded_pair_prefix(env_file, line))
+                .map(|(_, _, value_text)| value_text)
+                .unwrap_or("");
+            let value = value.trim().trim_end_matches("-->").trim();
+            value.trim_matches(|c| c == '"' || c == '\'').to_string()
+        })
 }
 
 pub fn get_private_key_name_for_file(env_file: &str) -> String {
@@ -1622,6 +1653,63 @@ mod tests {
         assert!(!line_has_key("# KEY=1", "KEY"));
         assert!(content_has_key("A=1\nKEY=2\n", "KEY"));
         assert!(!content_has_key("MY_KEY=1\nKEY_2=2\n", "KEY"));
+    }
+
+    #[test]
+    fn test_write_public_key_to_properties_file() {
+        // review §2.8: `.properties` uses `dotenv.public.key`, `:` and whitespace separators included
+        let dir = std::env::temp_dir().join(format!("dotenvx_pk_test_{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        // a new file gets the properties key name
+        let new_file = dir.join("application-prod.properties");
+        write_public_key_to_file(&new_file, "pub_new").unwrap();
+        let content = fs::read_to_string(&new_file).unwrap();
+        assert!(
+            content.contains("dotenv.public.key.prod=\"pub_new\""),
+            "{content}"
+        );
+        assert!(!content.contains("DOTENV_PUBLIC_KEY"), "{content}");
+        // an existing key written with `:` or whitespace is found, no second header is added
+        for line in [
+            "dotenv.public.key: pub1",
+            "dotenv.public.key pub1",
+            "dotenv.public.key=pub1",
+        ] {
+            let env_file = dir.join("application.properties");
+            fs::write(&env_file, format!("{line}\nserver.port=8080\n")).unwrap();
+            write_public_key_to_file(&env_file, "pub1").unwrap();
+            assert_eq!(
+                fs::read_to_string(&env_file).unwrap(),
+                format!("{line}\nserver.port=8080\n")
+            );
+            write_public_key_to_file(&env_file, "pub2").unwrap();
+            let content = fs::read_to_string(&env_file).unwrap();
+            assert_eq!(content, "dotenv.public.key=\"pub2\"\nserver.port=8080\n");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_create_env_file_properties_separators() {
+        // review §2.8: `create_env_file` must not add a second header to a `.properties` file
+        let dir = std::env::temp_dir().join(format!("dotenvx_pk_test_{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        for line in ["dotenv.public.key: pub1", "dotenv.public.key pub1"] {
+            let env_file = dir.join("application.properties");
+            let original = format!("{line}\nserver.port=8080\n");
+            fs::write(&env_file, &original).unwrap();
+            create_env_file(&env_file, "pub2", None, &None, &None);
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), original);
+        }
+        assert!(content_has_public_key_for_file(
+            "dotenv.public.key: pub1\n",
+            "application.properties"
+        ));
+        assert!(!content_has_public_key_for_file(
+            "dotenv.public.key.prod: pub1\n",
+            "application.properties"
+        ));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

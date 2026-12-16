@@ -145,10 +145,16 @@ fn from_path_with_dotenvx<P: AsRef<Path>>(env_file: P, is_override: bool) -> dot
                     private_key_for_file(&public_key, &profile_name, env_file.as_ref())
                         .map_err(private_key_not_found)?,
                 );
-            for item in dotenvy::from_filename_iter(&env_file)? {
-                let (key, value) = item?;
-                let env_value = check_and_decrypt(&private_key, &public_key, value)?;
-                set_env_var(&key, env_value, is_override);
+            // parse and decrypt everything before touching the environment:
+            // a failure must not leave it half loaded, like `from_read` (review §2.6)
+            let entries =
+                dotenvy::from_filename_iter(&env_file)?.collect::<dotenvy::Result<Vec<_>>>()?;
+            let mut items = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                items.push((key, check_and_decrypt(&private_key, &public_key, value)?));
+            }
+            for (key, value) in items {
+                set_env_var(&key, value, is_override);
             }
         } else if is_override {
             dotenvy::from_filename_override(&env_file)?;

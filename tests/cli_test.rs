@@ -1674,3 +1674,71 @@ fn errors_exit_with_non_zero_code() {
     sb.write(".env", "A=1\nA=2\n");
     assert!(!sb.run(&["lint"]).status.success());
 }
+
+#[test]
+fn init_gofr_checks_public_key_of_configs_env() {
+    // review §2.5: the existing-public-key check must look at `configs/.env`, the file gofr uses
+    let sb = Sandbox::new();
+    sb.write("configs/.env", "DOTENV_PUBLIC_KEY=\"02abc\"\nA=1\n");
+    let before = sb.read("configs/.env");
+    let output = sb.run(&["init", "--framework", "gofr"]);
+    assert!(
+        stderr(&output).contains("already exists and contains a public key"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stdout(&output).contains("Succeed"), "{}", stdout(&output));
+    assert_eq!(sb.read("configs/.env"), before);
+    // no private key was saved for the existing public key
+    assert!(!sb.dotenvx_dir().join(".env.keys.json").exists());
+    assert!(!sb.path(".env.keys").exists());
+}
+
+#[test]
+fn decrypt_keeps_inline_comments_preserved_by_encrypt() {
+    // review §2.7
+    let sb = Sandbox::new();
+    sb.write(
+        ".env",
+        "API_TOKEN=secret1 # the token\nDB_PASSWORD=\"pass1\" # db\n",
+    );
+    sb.ok(&["encrypt"]);
+    sb.ok(&["decrypt"]);
+    let content = sb.read(".env");
+    assert!(
+        content.contains("API_TOKEN=\"secret1\" # the token"),
+        "{content}"
+    );
+    assert!(content.contains("DB_PASSWORD=\"pass1\" # db"), "{content}");
+}
+
+#[test]
+fn keypair_mismatch_does_not_print_private_key() {
+    // review §2.8.1: stderr usually ends up in CI logs.
+    // `other.env` declares a foreign public key, the fallback finds the private key of `.env`
+    let sb = Sandbox::new();
+    let (sk, pk) = ecies::utils::generate_keypair();
+    let sk_hex = hex::encode(sk.serialize());
+    let pk_hex = hex::encode(pk.serialize_compressed());
+    let (_, other_pk) = ecies::utils::generate_keypair();
+    let other_pk_hex = hex::encode(other_pk.serialize_compressed());
+    sb.write(".env", &format!("DOTENV_PUBLIC_KEY=\"{pk_hex}\"\nA=1\n"));
+    sb.write(".env.keys", &format!("DOTENV_PRIVATE_KEY=\"{sk_hex}\"\n"));
+    sb.write(
+        "other.env",
+        &format!("DOTENV_PUBLIC_KEY=\"{other_pk_hex}\"\n"),
+    );
+    let output = sb.run(&["keypair", "-f", "other.env"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("does not match"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stderr(&output).contains(&sk_hex), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(&sk_hex[..6]),
+        "{}",
+        stderr(&output)
+    );
+}

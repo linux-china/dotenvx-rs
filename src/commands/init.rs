@@ -20,22 +20,11 @@ pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
         return;
     }
     let mut env_file = get_env_file_arg(command_matches, profile);
-    let env_file_exists = Path::new(&env_file).exists();
-    if env_file_exists {
-        if let Ok(file_content) = fs::read_to_string(&env_file) {
-            if is_public_key_included(&file_content) {
-                eprintln!("The .env file already exists and contains a public key: {env_file}");
-                return;
-            }
-        }
-    }
     let group_arg = command_matches.get_one::<String>("group").cloned();
     let name_arg = command_matches.get_one::<String>("name").cloned();
     let framework_arg = command_matches.get_one::<String>("framework").cloned();
-    let kp = EcKeyPair::generate();
-    let public_key = kp.get_pk_hex();
     let mut pair = format!("{}=\"{}\"", "KEY1", "value1");
-    // detect framework
+    // detect framework first: the final env file (e.g. `configs/.env` for gofr) is the one to check (review §2.5)
     if let Some(framework) = framework_arg.or_else(detect_framework) {
         if framework == "gofr" && env_file.starts_with(".env") {
             env_file = format!("configs/{env_file}");
@@ -43,6 +32,16 @@ pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
             pair = format!("{}=\"{}\"", "key1", "value1");
         }
     }
+    if Path::new(&env_file).exists() {
+        if let Ok(file_content) = fs::read_to_string(&env_file) {
+            if is_public_key_included(&file_content) {
+                eprintln!("The .env file already exists and contains a public key: {env_file}");
+                return;
+            }
+        }
+    }
+    let kp = EcKeyPair::generate();
+    let public_key = kp.get_pk_hex();
     // `sub/.env`, `app.env`, `configs/.env` all map to `DOTENV_PRIVATE_KEY`: never replace an existing key (review #1)
     let private_key_name = get_private_key_name_for_file(&env_file);
     if private_key_exists_in_file(KEYS_FILE_NAME, &private_key_name) {

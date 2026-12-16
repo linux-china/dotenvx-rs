@@ -199,3 +199,21 @@ fn find_env_file_path_searches_parent_directories() {
     let missing = format!(".env.{}", unique_profile());
     assert_eq!(find_env_file_path(&nested, &missing), None);
 }
+
+#[test]
+fn from_path_does_not_load_half_the_file_when_decryption_fails() {
+    // review §2.6: a failing value must not leave the values before it in the environment
+    let dir = tempfile::tempdir().unwrap();
+    let profile = unique_profile();
+    let upper = profile.to_uppercase();
+    let kp = key_pair();
+    let path = write_profile_env_file(dir.path(), &profile, &kp, "secret");
+    let mut content = fs::read_to_string(&path).unwrap();
+    content.push_str(&format!(
+        "{upper}_BROKEN=\"encrypted:bm90LWEtY2lwaGVydGV4dA==\"\n"
+    ));
+    fs::write(&path, content).unwrap();
+    assert!(from_path(&path).is_err());
+    assert!(env::var(format!("{upper}_SECRET")).is_err());
+    assert!(env::var(format!("{upper}_PLAIN")).is_err());
+}

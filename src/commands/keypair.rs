@@ -60,7 +60,9 @@ pub fn keypair_command(command_matches: &ArgMatches, profile: &Option<String>) {
         if !matched {
             eprintln!("{}", "The public key does not match the private key:".red());
             eprintln!("{env_pub_key_name}=\"{public_key_hex}\"");
-            eprintln!("{env_private_key_name}=\"{private_key_hex}\"");
+            // never print the private key in full: CI logs usually collect stderr (review §2.8.1)
+            let private_key_short = private_key_hex.chars().take(6).collect::<String>();
+            eprintln!("{env_private_key_name}=\"{private_key_short}...\"");
             std::process::exit(1);
         }
     }

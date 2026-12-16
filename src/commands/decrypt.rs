@@ -1,4 +1,5 @@
 use crate::commands::crypt_util::{decrypt_env_item, decrypt_value};
+use crate::commands::encrypt::inline_comment;
 use crate::commands::model::EnvFile;
 use crate::commands::{
     compile_key_patterns, dotenv_double_quote, entry_line_count, get_env_file_arg, get_private_key,
@@ -130,12 +131,21 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             if !is_encrypted_value_text(value_text) || !entries.contains_key(key) {
                 return None;
             }
-            let new_value = if is_properties {
-                properties_escape(&value)
-            } else {
-                dotenv_double_quote(&value)
-            };
-            Some(format!("{prefix}{key}={new_value}"))
+            if is_properties {
+                return Some(format!("{prefix}{key}={}", properties_escape(&value)));
+            }
+            let new_value = dotenv_double_quote(&value);
+            // keep the trailing inline comment that `encrypt` preserved, which may sit on the
+            // last line of a wrapped ciphertext (review §2.7)
+            let mut entry_value = value_text.to_string();
+            for line in &lines[i + 1..end] {
+                entry_value.push('\n');
+                entry_value.push_str(line);
+            }
+            Some(match inline_comment(&entry_value) {
+                Some(comment) => format!("{prefix}{key}={new_value} {comment}"),
+                None => format!("{prefix}{key}={new_value}"),
+            })
         });
         if let Some(new_line) = replacement {
             // the whole entry is replaced, continuation lines of a wrapped ciphertext included
