@@ -1411,7 +1411,11 @@ fn sync_refuses_new_target_in_another_format() {
     ] {
         let output = sb.run(&["sync", source, target]);
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-        assert!(stderr(&output).contains("different formats"), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("different formats"),
+            "{}",
+            stderr(&output)
+        );
         assert!(!sb.path(target).exists());
     }
     assert_eq!(fs::read_to_string(sb.path(".env.keys")).unwrap(), "");
@@ -2238,7 +2242,10 @@ fn doctor_fix_keeps_env_file_permissions() {
     sb.ok(&["init"]);
     let public_key = raw_value(&sb.read(".env"), "DOTENV_PUBLIC_KEY").unwrap();
     // no front matter, so `doctor --fix` rewrites the file
-    sb.write(".env", &format!("DOTENV_PUBLIC_KEY=\"{public_key}\"\nFOO=bar\n"));
+    sb.write(
+        ".env",
+        &format!("DOTENV_PUBLIC_KEY=\"{public_key}\"\nFOO=bar\n"),
+    );
     fs::set_permissions(sb.path(".env"), fs::Permissions::from_mode(0o644)).unwrap();
     let output = sb.run(&["doctor", "--fix"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -2271,4 +2278,117 @@ fn get_empty_value_and_missing_key_in_json() {
     assert_eq!(sb.ok(&["get", "EMPTY"]).trim(), r#"EMPTY="""#);
     let output = sb.run(&["get", "NOPE", "--format", "json"]);
     assert_ne!(output.status.code(), Some(0), "{}", stdout(&output));
+}
+
+/// Run with a timeout: `None` if the command was still running after `secs` (it is killed).
+fn run_with_timeout(sb: &Sandbox, args: &[&str], secs: u64) -> Option<Output> {
+    let mut child = sb
+        .command(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            return Some(child.wait_with_output().unwrap());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+#[test]
+fn env_directory_does_not_hang() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.path(".env")).unwrap();
+    sb.write("app.env", "A=1\n");
+    for args in [
+        &["get", "A", "-f", "app.env"][..],
+        &["set", "--plain", "B", "2", "-f", "app.env"],
+        &["encrypt", "-f", "app.env"],
+    ] {
+        let output = run_with_timeout(&sb, args, 10)
+            .unwrap_or_else(|| panic!("dotenvx {args:?} hangs when .env is a directory"));
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+    }
+}
+
+#[test]
+fn del_and_set_skip_continuation_lines_of_other_entries() {
+    let sb = Sandbox::new();
+    let content = "MSG=\"hello\nKEY=inside\"\nKEY=real\nB=1\n";
+    sb.write(".env", content);
+    sb.ok(&["del", "KEY"]);
+    assert_eq!(sb.read(".env"), "MSG=\"hello\nKEY=inside\"\nB=1\n");
+
+    sb.write(".env", content);
+    sb.ok(&["set", "--plain", "KEY", "new"]);
+    // `set` adds the public key header, the body must be intact
+    let updated = sb.read(".env");
+    assert!(
+        updated.ends_with("\nMSG=\"hello\nKEY=inside\"\nKEY=\"new\"\nB=1\n"),
+        "{updated}"
+    );
+
+    // `.properties`: `key=inside` is the continuation of `msg`
+    let content = "msg=hello \\\nkey=inside\nkey=real\nb=1\n";
+    sb.write("application.properties", content);
+    sb.ok(&["del", "key", "-f", "application.properties"]);
+    assert_eq!(
+        sb.read("application.properties"),
+        "msg=hello \\\nkey=inside\nb=1\n"
+    );
+}
+
+#[test]
+fn encrypt_decrypt_keep_crlf_line_endings() {
+    let sb = Sandbox::new();
+    let only_crlf = |content: &str| {
+        content.matches('\n').count() == content.matches("\r\n").count()
+            && content.ends_with("\r\n")
+    };
+    sb.write(
+        ".env",
+        "# comment\r\nA=1\r\nB=\"two\r\nlines\"\r\nC_PLAIN=3\r\n",
+    );
+    sb.ok(&["encrypt"]);
+    let encrypted = sb.read(".env");
+    assert!(only_crlf(&encrypted), "{encrypted:?}");
+    assert!(encrypted.contains("\r\nC_PLAIN=3\r\n"), "{encrypted:?}");
+    sb.ok(&["decrypt"]);
+    let decrypted = sb.read(".env");
+    assert!(only_crlf(&decrypted), "{decrypted:?}");
+    assert!(decrypted.contains("\r\nA=\"1\"\r\n"), "{decrypted:?}");
+    // signing keeps CRLF too, and the signature stays valid
+    sb.ok(&["encrypt", "--sign"]);
+    let signed = sb.read(".env");
+    assert!(only_crlf(&signed), "{signed:?}");
+    sb.ok(&["verify"]);
+    sb.ok(&["decrypt"]);
+    let decrypted = sb.read(".env");
+    assert!(only_crlf(&decrypted), "{decrypted:?}");
+    sb.ok(&["verify"]);
+    // the multi-line value of a CRLF file holds `\r\n`, and survives the round trip unchanged
+    let json = sb.ok(&["get", "B", "--format", "json"]);
+    assert!(json.contains(r#""two\r\nlines""#), "{json}");
+}
+
+#[test]
+fn run_plain_file_mentioning_encrypted_needs_no_private_key() {
+    let sb = Sandbox::new();
+    sb.write(
+        ".env",
+        "# values are encrypted: later\nDOC_URL=https://x/encrypted:foo\nA=1\n",
+    );
+    let out = sb.ok(&[
+        "run",
+        "--",
+        "sh",
+        "-c",
+        "printf '%s|%s' \"$A\" \"$DOC_URL\"",
+    ]);
+    assert_eq!(out, "1|https://x/encrypted:foo");
 }

@@ -62,14 +62,17 @@ fn rotate_env_file(env_file: &str, profile: &Option<String>) -> Result<(), Strin
             &None,
             &None,
         );
-        format!("{header}\n{}", rotated.content)
+        // lines added to a CRLF file are CRLF too (review §1.3)
+        let nl = crate::commands::line_ending_of(&rotated.content);
+        let header = crate::commands::with_line_ending(&header, nl);
+        format!("{header}{nl}{}", rotated.content)
     };
     let was_signed = get_signature(&file_content).is_some();
     if was_signed {
         new_content =
             sign_and_update_env_file_content(&new_sk, &new_content).map_err(|e| e.to_string())?;
         if !new_content.ends_with('\n') {
-            new_content.push('\n');
+            new_content.push_str(crate::commands::line_ending_of(&new_content));
         }
     }
 

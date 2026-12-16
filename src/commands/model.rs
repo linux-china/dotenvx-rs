@@ -496,7 +496,10 @@ fn is_front_matter_marker(line: &str) -> bool {
 /// a `# sign:` line anywhere else, e.g. inside a multi-line quoted value, is ordinary content
 /// and stays part of the signed message, see review §1.3.
 fn signature_line_index(lines: &[&str]) -> Option<usize> {
-    if !lines.first().is_some_and(|line| is_front_matter_marker(line)) {
+    if !lines
+        .first()
+        .is_some_and(|line| is_front_matter_marker(line))
+    {
         return None;
     }
     for (i, line) in lines.iter().enumerate().skip(1) {
@@ -552,8 +555,9 @@ pub fn sign_and_update_env_file_content(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let new_content =
         if !(env_file_content.starts_with("# ---") || env_file_content.starts_with("#---")) {
-            // append front matter for signature
-            let front_matter = construct_front_matter();
+            // append front matter for signature, in the file's line ending (review §1.3)
+            let nl = crate::commands::line_ending_of(env_file_content);
+            let front_matter = crate::commands::with_line_ending(&construct_front_matter(), nl);
             format!("{front_matter}{env_file_content}")
         } else {
             env_file_content.to_string()
@@ -563,28 +567,34 @@ pub fn sign_and_update_env_file_content(
     Ok(update_signature(&new_content, &signature))
 }
 
+/// Put `# sign: {signature}` into the front matter (before its end marker), replacing an existing
+/// signature line. Every other line is kept as it is, line endings included (review §1.3); the
+/// signed message itself stays line-ending neutral, see [`remove_signature`].
+/// A content without front matter is returned unchanged.
 pub fn update_signature(env_file_content: &str, signature: &str) -> String {
-    // remove existing signature line
-    let new_content = remove_signature(env_file_content);
-    let new_signature = format!("# sign: {signature}");
-    // check front matter or not
-    if new_content.starts_with("# ---") || new_content.starts_with("#---") {
-        let mut lines = new_content.lines().collect::<Vec<_>>();
-        // Find index of "# ---" or "#---" from lines
-        let index = lines[1..]
-            .iter()
-            .position(|&line| line.starts_with("# ---") || line.starts_with("#---"));
-        if let Some(idx) = index {
-            // Insert the signature line before the end marker
-            lines.insert(idx + 1, &new_signature);
-        } else {
-            // If no end marker found, append the signature as second line
-            lines.insert(1, &new_signature);
-        }
-        lines.join("\n")
-    } else {
-        env_file_content.to_string()
+    if !(env_file_content.starts_with("# ---") || env_file_content.starts_with("#---")) {
+        return env_file_content.to_string();
     }
+    let nl = crate::commands::line_ending_of(env_file_content);
+    let (lines, raw_lines) = crate::commands::split_lines(env_file_content);
+    let mut lines = lines;
+    let mut raw_lines: Vec<String> = raw_lines.into_iter().map(String::from).collect();
+    // remove the existing signature line
+    if let Some(idx) = signature_line_index(&lines) {
+        lines.remove(idx);
+        raw_lines.remove(idx);
+    }
+    // insert before the end marker, or as the second line if there is none
+    let index = lines[1..]
+        .iter()
+        .position(|line| is_front_matter_marker(line))
+        .map_or(1, |idx| idx + 1);
+    if !raw_lines[index - 1].ends_with('\n') {
+        raw_lines[index - 1].push_str(nl);
+    }
+    let ending = if index < raw_lines.len() { nl } else { "" };
+    raw_lines.insert(index, format!("# sign: {signature}{ending}"));
+    raw_lines.concat()
 }
 
 impl EnvFile {
@@ -684,12 +694,19 @@ mod tests {
         let signed = super::sign_and_update_env_file_content(&pair.get_sk_hex(), content).unwrap();
         let signature = super::get_signature(&signed).unwrap();
         assert!(
-            verify_signature(&pair.get_pk_hex(), &super::remove_signature(&signed), &signature)
-                .unwrap()
+            verify_signature(
+                &pair.get_pk_hex(),
+                &super::remove_signature(&signed),
+                &signature
+            )
+            .unwrap()
         );
         let tampered = signed.replace("line1\n", "line1\n# sign: injected\n");
         assert_ne!(tampered, signed);
-        assert_eq!(super::get_signature(&tampered).as_deref(), Some(signature.as_str()));
+        assert_eq!(
+            super::get_signature(&tampered).as_deref(),
+            Some(signature.as_str())
+        );
         let message = super::remove_signature(&tampered);
         assert!(message.contains("# sign: injected"));
         assert!(!verify_signature(&pair.get_pk_hex(), &message, &signature).unwrap_or(false));

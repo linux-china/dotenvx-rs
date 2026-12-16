@@ -79,8 +79,10 @@ pub fn find_dotenv_keys_file() -> Option<PathBuf> {
     find_dotenv_keys_file_by_path(&current_dir)
 }
 
+/// The first `.env.keys` file from `dir` upward. Only regular files count: a directory with that
+/// name is skipped, reading it would fail forever (review §1.1).
 pub fn find_dotenv_keys_file_by_path(dir: &Path) -> Option<PathBuf> {
-    if dir.join(".env.keys").exists() {
+    if dir.join(".env.keys").is_file() {
         return Some(dir.join(".env.keys"));
     } else if let Some(parent) = dir.parent() {
         return find_dotenv_keys_file_by_path(parent);
@@ -88,8 +90,10 @@ pub fn find_dotenv_keys_file_by_path(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The first `env_file_name` file from `dir` upward. Only regular files count: projects may use a
+/// `.env/` directory, which must not be read as an env file (review §1.1).
 pub fn find_env_file_path(dir: &Path, env_file_name: &str) -> Option<PathBuf> {
-    if dir.join(env_file_name).exists() {
+    if dir.join(env_file_name).is_file() {
         return Some(dir.join(env_file_name));
     } else if let Some(parent) = dir.parent() {
         return find_env_file_path(parent, env_file_name);

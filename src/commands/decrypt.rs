@@ -2,11 +2,11 @@ use crate::commands::crypt_util::{decrypt_env_item, decrypt_value};
 use crate::commands::encrypt::inline_comment;
 use crate::commands::model::EnvFile;
 use crate::commands::{
-    compile_key_patterns, dotenv_double_quote, entry_line_count, get_env_file_arg, get_private_key,
-    get_private_key_for_file, get_private_key_for_public_key, get_public_key_from_text_file,
-    is_encrypted_value_text, is_public_key_name, is_remote_env_file, properties_escape,
-    public_key_names_for_file, read_content_from_dotenv_url, resign_env_file_if_signed,
-    split_assignment, std_output, unquote_properties_value,
+    compile_key_patterns, dotenv_double_quote, ending_of, entry_line_count, get_env_file_arg,
+    get_private_key, get_private_key_for_file, get_private_key_for_public_key,
+    get_public_key_from_text_file, is_encrypted_value_text, is_public_key_name, is_remote_env_file,
+    properties_escape, public_key_names_for_file, read_content_from_dotenv_url,
+    resign_env_file_if_signed, split_assignment, split_lines, std_output, unquote_properties_value,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -114,8 +114,9 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
     for (key, value) in ordered_entries {
         values.entry(key).or_default().push_back(value);
     }
-    let lines: Vec<&str> = file_content.lines().collect();
-    let mut new_lines: Vec<String> = Vec::new();
+    // every line keeps its own line ending, a CRLF file stays CRLF (review §1.3)
+    let (lines, raw_lines) = split_lines(&file_content);
+    let mut new_content = String::with_capacity(file_content.len());
     let mut is_changed = false;
     let mut i = 0;
     // only `encrypted:` values are rewritten, keeping indentation and the `export ` prefix (review #1)
@@ -126,7 +127,7 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         } else {
             1
         };
-        let end = (i + line_count).min(lines.len());
+        let end = (i + line_count.max(1)).min(lines.len());
         let replacement = assignment.and_then(|(prefix, key, value_text)| {
             // consume this occurrence's value even when the entry is kept, so that later
             // occurrences of the same key stay aligned with the parser
@@ -151,18 +152,23 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             })
         });
         if let Some(new_line) = replacement {
-            // the whole entry is replaced, continuation lines of a wrapped ciphertext included
-            new_lines.push(new_line);
+            // the whole entry is replaced, continuation lines of a wrapped ciphertext included,
+            // the new line takes the ending of the entry's last line
+            new_content.push_str(&new_line);
+            new_content.push_str(ending_of(raw_lines[end - 1]));
             is_changed = true;
         } else {
-            new_lines.extend(lines[i..end].iter().map(|l| l.to_string()));
+            raw_lines[i..end]
+                .iter()
+                .for_each(|l| new_content.push_str(l));
         }
         i = end;
     }
     // stdout with text format
     if is_stdout {
-        for line in new_lines {
-            println!("{line}");
+        print!("{new_content}");
+        if !new_content.is_empty() && !new_content.ends_with('\n') {
+            println!();
         }
         return;
     }
@@ -170,10 +176,7 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         println!("{}", format!("✔ no changes ({env_file})").green());
         return;
     }
-    let mut new_file_content = new_lines.join("\n");
-    if file_content.ends_with('\n') {
-        new_file_content.push('\n');
-    }
+    let new_file_content = new_content;
     // decrypted .env now holds plaintext secrets, write it owner-only on Unix
     if let Err(e) = crate::commands::write_private_file(&env_file, new_file_content.as_bytes()) {
         eprintln!("{}", format!("✘ failed to write {env_file}: {e}").red());

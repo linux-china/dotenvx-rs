@@ -136,8 +136,14 @@ pub fn from_read_iter<R: Read>(reader: R) -> dotenvy::Result<Vec<(String, String
 
 fn from_path_with_dotenvx<P: AsRef<Path>>(env_file: P, is_override: bool) -> dotenvy::Result<()> {
     if env_file.as_ref().exists() {
-        let dotenv_content = std::fs::read_to_string(&env_file).map_err(dotenvy::Error::Io)?;
-        if dotenv_content.contains("encrypted:") {
+        // parse everything first: the private key is only needed when a value is encrypted, an
+        // `encrypted:` text in a comment or inside a plain value must not require one (review §1.4)
+        let entries =
+            dotenvy::from_filename_iter(&env_file)?.collect::<dotenvy::Result<Vec<_>>>()?;
+        let items = if entries
+            .iter()
+            .any(|(_, value)| value.starts_with("encrypted:"))
+        {
             let public_key = get_public_key(&env_file);
             let profile_name = profile_name_of_path(env_file.as_ref());
             let private_key =
@@ -145,21 +151,18 @@ fn from_path_with_dotenvx<P: AsRef<Path>>(env_file: P, is_override: bool) -> dot
                     private_key_for_file(&public_key, &profile_name, env_file.as_ref())
                         .map_err(private_key_not_found)?,
                 );
-            // parse and decrypt everything before touching the environment:
+            // decrypt everything before touching the environment:
             // a failure must not leave it half loaded, like `from_read` (review §2.6)
-            let entries =
-                dotenvy::from_filename_iter(&env_file)?.collect::<dotenvy::Result<Vec<_>>>()?;
             let mut items = Vec::with_capacity(entries.len());
             for (key, value) in entries {
                 items.push((key, check_and_decrypt(&private_key, &public_key, value)?));
             }
-            for (key, value) in items {
-                set_env_var(&key, value, is_override);
-            }
-        } else if is_override {
-            dotenvy::from_filename_override(&env_file)?;
+            items
         } else {
-            dotenvy::from_filename(env_file)?;
+            entries
+        };
+        for (key, value) in items {
+            set_env_var(&key, value, is_override);
         }
     }
     Ok(())
@@ -327,6 +330,23 @@ mod tests {
         }
         dotenv_override().unwrap();
         assert_eq!(env::var("HELLO").unwrap(), "World");
+    }
+
+    #[test]
+    fn test_from_path_plain_file_mentioning_encrypted_needs_no_private_key() {
+        // review §1.4: `encrypted:` in a comment or inside a plain value is no encrypted value
+        let key = format!("DOTENVX_FROM_PATH_{}", uuid::Uuid::now_v7().simple());
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir
+            .path()
+            .join(format!(".env.t{}", uuid::Uuid::now_v7().simple()));
+        fs::write(
+            &env_file,
+            format!("# values are encrypted: later\n{key}=https://x/encrypted:foo\n"),
+        )
+        .unwrap();
+        from_path(&env_file).unwrap();
+        assert_eq!(env::var(&key).unwrap(), "https://x/encrypted:foo");
     }
 
     #[test]

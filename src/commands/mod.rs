@@ -229,11 +229,28 @@ pub fn read_dotenv_file<P: AsRef<Path>>(
             entries.insert(key, unquote_properties_value(value));
         })?;
     } else {
-        for (key, value) in dotenvx_rs::raw_env::from_path_iter(path)?.flatten() {
-            entries.insert(key.clone(), value.clone());
-        }
+        collect_raw_entries(dotenvx_rs::raw_env::from_path_iter(path)?, &mut entries)?;
     }
     Ok(entries)
+}
+
+/// Collect the entries of a raw dotenv iterator. A line that doesn't parse is skipped, but an I/O
+/// error stops the reading: it repeats on every call (e.g. reading a directory), `.flatten()`
+/// would loop forever (review §1.1).
+fn collect_raw_entries<R: io::Read>(
+    iter: dotenvx_rs::raw_env::Iter<R>,
+    entries: &mut HashMap<String, String>,
+) -> io::Result<()> {
+    for item in iter {
+        match item {
+            Ok((key, value)) => {
+                entries.insert(key, value);
+            }
+            Err(dotenvy::Error::Io(e)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn read_dotenv_url(
@@ -243,9 +260,7 @@ pub fn read_dotenv_url(
     let mut entries: HashMap<String, String> = HashMap::new();
     let body = read_content_from_dotenv_url(file_url, headers)?;
     let reader = io::Cursor::new(body.into_bytes());
-    for (key, value) in dotenvx_rs::raw_env::from_read_iter(reader).flatten() {
-        entries.insert(key.clone(), value.clone());
-    }
+    collect_raw_entries(dotenvx_rs::raw_env::from_read_iter(reader), &mut entries)?;
     Ok(entries)
 }
 
@@ -335,7 +350,7 @@ fn lookup_private_key(
     let key_names = private_key_names(profile_name);
     let dotenv_keys_file_path = get_dotenv_keys_file_path(profile_name);
     let key_entries = if let Some(file_path) = &dotenv_keys_file_path
-        && file_path.exists()
+        && file_path.is_file()
     {
         read_dotenv_file(file_path)?
     } else {
@@ -494,7 +509,7 @@ fn declared_public_key(
         find_env_file_path(&env::current_dir()?, &env_file_name)
             .unwrap_or_else(|| PathBuf::from(env_file_name))
     };
-    let entries = if dotenv_file_path.exists() {
+    let entries = if dotenv_file_path.is_file() {
         read_dotenv_file(&dotenv_file_path)?
     } else {
         HashMap::new()
@@ -642,17 +657,20 @@ pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &
         );
         // 只去掉开头的空白，保留原有的行尾（CRLF）；没有末尾换行时补一个
         let body = content.trim_start();
+        let nl = line_ending_of(body);
         let newline = if body.is_empty() || body.ends_with('\n') {
             ""
         } else {
-            "\n"
+            nl
         };
-        let new_content = format!("{}\n{body}{newline}", header.trim());
+        let header = with_line_ending(header.trim(), nl);
+        let new_content = format!("{header}{nl}{body}{newline}");
         write_env_file(&env_file, new_content).unwrap();
     } else if content.ends_with("\n") {
         write_env_file(&env_file, content).unwrap();
     } else {
-        write_env_file(&env_file, format!("{content}\n")).unwrap();
+        let nl = line_ending_of(content);
+        write_env_file(&env_file, format!("{content}{nl}")).unwrap();
     }
 }
 
@@ -797,6 +815,58 @@ pub fn is_encrypted_value_text(value_text: &str) -> bool {
         .starts_with("encrypted:")
 }
 
+/// The line ending used by `content`: `\r\n` if its first line ends with it, otherwise `\n`.
+pub fn line_ending_of(content: &str) -> &'static str {
+    match content.find('\n') {
+        Some(pos) if content[..pos].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// `text` (generated with `\n`, e.g. a header) with its line endings converted to `nl`, so that
+/// lines added to a CRLF file are CRLF too (review §1.3).
+pub fn with_line_ending(text: &str, nl: &str) -> String {
+    if nl == "\n" {
+        text.to_string()
+    } else {
+        text.replace("\r\n", "\n").replace('\n', nl)
+    }
+}
+
+/// The lines of `content` with their line endings (`raw`) and without them (`lines`).
+pub fn split_lines(content: &str) -> (Vec<&str>, Vec<&str>) {
+    let raw: Vec<&str> = content.split_inclusive('\n').collect();
+    let lines = raw
+        .iter()
+        .map(|l| l.trim_end_matches(['\r', '\n']))
+        .collect();
+    (lines, raw)
+}
+
+/// The line ending of a raw line from [`split_lines`] (empty for a last line without one).
+pub fn ending_of(raw_line: &str) -> &str {
+    &raw_line[raw_line.trim_end_matches(['\r', '\n']).len()..]
+}
+
+/// Number of lines of the entry starting at `lines[start]`, at least 1 and never past the end.
+///
+/// Every assignment is skipped as a whole, not only the one of the key being looked for: a
+/// continuation line of another entry (`MSG="a` / `KEY=b"`) must never be taken for a definition
+/// of `KEY` (review §1.2).
+fn entry_span(env_file: &str, lines: &[&str], start: usize) -> usize {
+    let body = strip_embedded_pair_prefix(env_file, lines[start]);
+    let is_entry = if env_file.ends_with(".properties") {
+        // comments never continue, every other line may end with `\`
+        !(body.is_empty() || body.starts_with('#') || body.starts_with('!'))
+    } else {
+        split_assignment(env_file, body).is_some()
+    };
+    if !is_entry {
+        return 1;
+    }
+    entry_line_count(env_file, lines, start).clamp(1, lines.len() - start)
+}
+
 /// 删除 `content` 中所有定义了 `key` 的条目（包括多行值的续行），保留其余行的换行符。
 /// 没有找到 `key` 时返回 `None`。
 pub fn remove_key_entries(content: &str, env_file: &str, key: &str) -> Option<String> {
@@ -809,13 +879,15 @@ pub fn remove_key_entries(content: &str, env_file: &str, key: &str) -> Option<St
     let mut removed = false;
     let mut i = 0;
     while i < lines.len() {
+        let count = entry_span(env_file, &lines, i);
         if line_defines_key(env_file, lines[i], key) {
-            i += entry_line_count(env_file, &lines, i);
             removed = true;
         } else {
-            new_content.push_str(raw_lines[i]);
-            i += 1;
+            raw_lines[i..i + count]
+                .iter()
+                .for_each(|l| new_content.push_str(l));
         }
+        i += count;
     }
     removed.then_some(new_content)
 }
@@ -838,17 +910,18 @@ pub fn replace_key_entries(
     let mut replaced = false;
     let mut i = 0;
     while i < lines.len() {
+        let count = entry_span(env_file, &lines, i);
         if line_defines_key(env_file, lines[i], key) {
-            let count = entry_line_count(env_file, &lines, i).max(1);
-            let last = raw_lines[(i + count).min(lines.len()) - 1];
+            let last = raw_lines[i + count - 1];
             new_content.push_str(&make_pair(line_has_export_prefix(env_file, lines[i])));
             new_content.push_str(&last[last.trim_end_matches(['\r', '\n']).len()..]);
-            i += count;
             replaced = true;
         } else {
-            new_content.push_str(raw_lines[i]);
-            i += 1;
+            raw_lines[i..i + count]
+                .iter()
+                .for_each(|l| new_content.push_str(l));
         }
+        i += count;
     }
     replaced.then_some(new_content)
 }
@@ -888,7 +961,7 @@ pub fn resign_env_file_if_signed(env_file: &str, original_content: &str) {
             let signed = if signed.ends_with('\n') {
                 signed
             } else {
-                format!("{signed}\n")
+                format!("{signed}{}", line_ending_of(&signed))
             };
             write_env_file(env_file, signed).map_err(|e| e.into())
         });
