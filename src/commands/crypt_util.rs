@@ -70,6 +70,8 @@ impl EcKeyPair {
 }
 
 pub fn check_sk_hex(sk_hex: &str) -> &str {
+    // surrounding whitespace is never part of the key: a trailing `\n` would become its last char (review B4)
+    let sk_hex = sk_hex.trim();
     let key_len = sk_hex.len();
     if key_len > 64 {
         &sk_hex[(key_len - 64)..]
@@ -528,6 +530,19 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn test_decrypt_with_private_key_surrounded_by_whitespace() -> TestResult {
+        // review B4: `get`/`decrypt` used to fail with "Invalid character '\n' at position 63"
+        let kp = EcKeyPair::generate();
+        let encrypted = encrypt_env_item(&kp.get_pk_hex(), "3")?;
+        let sk = kp.get_sk_hex();
+        for padded in [format!("{sk}\n"), format!(" {sk} "), format!("\t{sk}\r\n")] {
+            assert_eq!(check_sk_hex(&padded), sk);
+            assert_eq!(decrypt_env_item(&padded, &encrypted)?, "3");
+        }
+        Ok(())
     }
 
     #[test]

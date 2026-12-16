@@ -168,11 +168,18 @@ pub fn private_key_names(profile_name: &Option<String>) -> Vec<String> {
     names
 }
 
-/// Strip the optional `{...}` suffix of a private key value.
+/// Normalize a private key value: strip the optional `{...}` suffix and the surrounding whitespace
+/// (a trailing `\n` is common in CI secrets and docker env-files, review B4).
 pub fn trim_private_key(private_key_hex: String) -> String {
-    match private_key_hex.find('{') {
-        Some(pos) => private_key_hex[..pos].to_string(),
-        None => private_key_hex,
+    let key = match private_key_hex.find('{') {
+        Some(pos) => &private_key_hex[..pos],
+        None => private_key_hex.as_str(),
+    };
+    let key = key.trim();
+    if key.len() == private_key_hex.len() {
+        private_key_hex
+    } else {
+        key.to_string()
     }
 }
 

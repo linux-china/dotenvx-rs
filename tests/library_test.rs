@@ -179,6 +179,21 @@ fn get_private_key_from_profile_env_var_must_match_public_key() {
 }
 
 #[test]
+fn private_key_with_surrounding_whitespace_is_normalized() {
+    // a trailing `\n` is common in CI secrets and docker env-files (review B4)
+    let profile = unique_profile();
+    let key_name = format!("DOTENV_PRIVATE_KEY_{}", profile.to_uppercase());
+    let kp = key_pair();
+    let padded = format!("  {}\n", kp.sk);
+    let env = |name: &str| (name == key_name).then(|| padded.clone());
+    let profile = Some(profile);
+    let find =
+        |public_key: Option<&str>| find_private_key_with_env(public_key, &profile, None, env);
+    assert_eq!(find(None).unwrap(), kp.sk);
+    assert_eq!(find(Some(&kp.pk)).unwrap(), kp.sk);
+}
+
+#[test]
 fn profile_name_from_file_name() {
     assert_eq!(get_profile_name_from_file(".env"), None);
     assert_eq!(
