@@ -461,26 +461,38 @@ fn lookup_private_key(
     profile_name: &Option<String>,
     env_lookup: EnvLookup,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    lookup_private_key_in(profile_name, None, env_lookup)
+}
+
+/// Like [`lookup_private_key`], but `env_keys_file` (the `.env.keys` next to the env file),
+/// when given, is searched before the one found from cwd upward (review §2.3).
+fn lookup_private_key_in(
+    profile_name: &Option<String>,
+    env_keys_file: Option<&Path>,
+    env_lookup: EnvLookup,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let key_names = private_key_names(profile_name);
-    let dotenv_keys_file_path = get_dotenv_keys_file_path(profile_name);
-    let key_entries = if let Some(file_path) = &dotenv_keys_file_path
-        && file_path.is_file()
-    {
-        read_dotenv_file(file_path)?
-    } else {
-        HashMap::new()
-    };
     // same order as get_private_key_for_public_key: environment variable first, then .env.keys
     for key_name in &key_names {
         if let Some(private_key) = env_lookup(key_name) {
             return Ok(Some(trim_private_key(private_key)));
         }
     }
-    for key_name in &key_names {
-        if let Some(private_key) = key_entries.get(key_name) {
-            return Ok(Some(trim_private_key(
-                private_key.trim_matches('"').to_owned(),
-            )));
+    let keys_files = env_keys_file
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(get_dotenv_keys_file_path(profile_name));
+    for file_path in keys_files {
+        if !file_path.is_file() {
+            continue;
+        }
+        let key_entries = read_dotenv_file(&file_path)?;
+        for key_name in &key_names {
+            if let Some(private_key) = key_entries.get(key_name) {
+                return Ok(Some(trim_private_key(
+                    private_key.trim_matches('"').to_owned(),
+                )));
+            }
         }
     }
     Ok(None)
@@ -491,7 +503,19 @@ fn lookup_private_key(
 pub fn get_or_create_private_key(
     profile_name: &Option<String>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if let Some(private_key) = lookup_private_key(profile_name, &process_env)? {
+    get_or_create_private_key_in(profile_name, None)
+}
+
+/// Like [`get_or_create_private_key`]; with `env_keys_file` (the `.env.keys` next to the env file,
+/// see [`keys_file_for_env_file`]) the key is looked up there first and a new key is written there,
+/// not to cwd, so `encrypt`/`set -f other/.env` keep the key next to `other/.env` (review §2.3).
+/// `g_` profiles always use `$HOME/.env.keys`.
+fn get_or_create_private_key_in(
+    profile_name: &Option<String>,
+    env_keys_file: Option<&Path>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let env_keys_file = env_keys_file.filter(|_| !is_global_profile(profile_name));
+    if let Some(private_key) = lookup_private_key_in(profile_name, env_keys_file, &process_env)? {
         return Ok(private_key);
     }
     let env_key_name = get_private_key_name(profile_name);
@@ -503,15 +527,16 @@ pub fn get_or_create_private_key(
     let key_pair = KeyPair::new(&public_key_hex, &private_key_hex, profile_name);
     // `.env.keys` found from cwd upward may belong to a parent (another) project: only reuse the one in cwd,
     // otherwise create `.env.keys` in the current directory (review #16)
-    let file_path = match dotenv_keys_file_path {
-        Some(path) if is_global_profile(profile_name) || is_in_current_dir(&path) => path,
+    let file_path = match (env_keys_file, dotenv_keys_file_path) {
+        (Some(path), _) => path.to_path_buf(),
+        (None, Some(path)) if is_global_profile(profile_name) || is_in_current_dir(&path) => path,
         _ => PathBuf::from(KEYS_FILE_NAME),
     };
     // keep the old content, so a key that cannot be read back is not left in `.env.keys`
     let previous_content = fs::read(&file_path).ok();
     write_private_key_to_file(&file_path, &env_key_name, &key_pair, false)?;
     // make sure the new private key is persisted, otherwise values encrypted with it can never be decrypted
-    match lookup_private_key(profile_name, &process_env) {
+    match lookup_private_key_in(profile_name, Some(&file_path), &process_env) {
         Ok(Some(saved_key)) if saved_key == private_key_hex => Ok(saved_key),
         _ => {
             // roll back the line just written: a line that does not parse breaks the file (review §1.2)
@@ -524,7 +549,8 @@ pub fn get_or_create_private_key(
                 Err(e) => format!("failed to restore {}: {e}", file_path.display()),
             };
             Err(format!(
-                "Failed to save new private key {env_key_name} to {KEYS_FILE_NAME} ({rollback_note})"
+                "Failed to save new private key {env_key_name} to {} ({rollback_note})",
+                file_path.display()
             )
             .into())
         }
@@ -567,7 +593,9 @@ fn resolve_public_key_for_file(
         return Ok(public_key);
     }
     let profile_name = get_profile_name_from_file(env_file);
-    resolve_public_key(&profile_name, create)
+    // a new key pair goes to the `.env.keys` next to the env file, not to cwd (review §2.3)
+    let keys_file = keys_file_for_env_file(env_file);
+    resolve_public_key_in(&profile_name, Some(&keys_file), create)
 }
 
 /// Read the public key declared in `env_file`: the key named after the file's profile first,
@@ -653,12 +681,21 @@ fn resolve_public_key(
     profile_name: &Option<String>,
     create: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    resolve_public_key_in(profile_name, None, create)
+}
+
+/// `env_keys_file`: where [`get_or_create_private_key_in`] looks first and writes a new key, used only with `create`.
+fn resolve_public_key_in(
+    profile_name: &Option<String>,
+    env_keys_file: Option<&Path>,
+    create: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
     if let Some(public_key) = declared_public_key(profile_name, &process_env)? {
         return Ok(public_key);
     }
     // get public key from the default private key
     let private_key_hex = if create {
-        get_or_create_private_key(profile_name)?
+        get_or_create_private_key_in(profile_name, env_keys_file)?
     } else {
         get_private_key(profile_name)?
     };

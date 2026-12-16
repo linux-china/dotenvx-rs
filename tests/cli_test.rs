@@ -532,6 +532,43 @@ fn encrypt_plain_env_file_adds_public_key_and_skips_plain_keys() {
     assert_eq!(sb.read(".env"), content);
 }
 
+/// review §2.3: a key pair created for `other/.env` goes to `other/.env.keys`, not to cwd.
+#[test]
+fn encrypt_and_set_other_dir_file_save_private_key_next_to_it() {
+    let sb = Sandbox::new();
+    sb.write("other/.env", "DB_PASSWORD=pass1\n");
+    sb.ok(&["encrypt", "-f", "other/.env"]);
+    assert!(!sb.path(".env.keys").exists(), "key written to cwd");
+    let keys = sb.read("other/.env.keys");
+    let private_key = raw_value(&keys, "DOTENV_PRIVATE_KEY").expect("private key next to file");
+    assert_eq!(
+        raw_value(&sb.read("other/.env"), "DOTENV_PUBLIC_KEY").as_deref(),
+        Some(public_key_of(&private_key).as_str())
+    );
+
+    sb.write("app/.env.prod", "");
+    sb.ok(&["set", "-f", "app/.env.prod", "API_TOKEN", "t0k"]);
+    assert!(!sb.path(".env.keys").exists(), "key written to cwd");
+    let keys = sb.read("app/.env.keys");
+    let private_key =
+        raw_value(&keys, "DOTENV_PRIVATE_KEY_PROD").expect("private key next to file");
+    assert_eq!(
+        raw_value(&sb.read("app/.env.prod"), "DOTENV_PUBLIC_KEY_PROD").as_deref(),
+        Some(public_key_of(&private_key).as_str())
+    );
+
+    // decrypt without the global key store
+    fs::remove_dir_all(sb.dotenvx_dir()).ok();
+    assert_eq!(
+        sb.ok(&["get", "-f", "other/.env", "DB_PASSWORD"]).trim(),
+        r#"DB_PASSWORD="pass1""#
+    );
+    assert_eq!(
+        sb.ok(&["get", "-f", "app/.env.prod", "API_TOKEN"]).trim(),
+        r#"API_TOKEN="t0k""#
+    );
+}
+
 #[test]
 fn encrypt_already_encrypted_file_reports_no_changes() {
     let sb = Sandbox::new();
