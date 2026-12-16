@@ -95,6 +95,13 @@ pub fn sync_command(command_matches: &ArgMatches) {
 /// (and every plain sensitive value) is encrypted with the new public key, other lines are kept
 /// verbatim, `export` prefixes and multi-line values included (review 1.2).
 fn sync_to_new_target(source: &str, target: &str) {
+    // lines are copied verbatim, so `a.b: v` would end up in a dotenv file (review §3.4)
+    let is_properties = source.ends_with(".properties");
+    if is_properties != target.ends_with(".properties") {
+        fail(format!(
+            "{source} and {target} have different formats (.properties vs dotenv), refusing to create {target} from {source}."
+        ));
+    }
     let profile = get_profile_name_from_file(target);
     let target_file_path = Path::new(target);
     // `sub/.env` maps to `DOTENV_PRIVATE_KEY` too: never replace an existing key (review #1)
@@ -114,7 +121,6 @@ fn sync_to_new_target(source: &str, target: &str) {
     let private_key = source_private_key(source, &source_items);
     let kp = EcKeyPair::generate();
     let new_public_key = kp.get_pk_hex();
-    let is_properties = source.ends_with(".properties");
 
     // only the front matter is dropped here, the public key line and the fixed hint comment are
     // skipped below, every other line is kept wherever the public key is (review #8)

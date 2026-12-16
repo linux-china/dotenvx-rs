@@ -1399,6 +1399,24 @@ fn sync_missing_source_fails() {
     assert!(!sb.path(".env.test").exists());
 }
 
+#[test]
+fn sync_refuses_new_target_in_another_format() {
+    let sb = Sandbox::new();
+    sb.write("application.properties", "a.b: v\n");
+    sb.write(".env", "A=v\n");
+    sb.write(".env.keys", "");
+    for (source, target) in [
+        ("application.properties", ".env.prod"),
+        (".env", "application-prod.properties"),
+    ] {
+        let output = sb.run(&["sync", source, target]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(stderr(&output).contains("different formats"), "{}", stderr(&output));
+        assert!(!sb.path(target).exists());
+    }
+    assert_eq!(fs::read_to_string(sb.path(".env.keys")).unwrap(), "");
+}
+
 // ---------------------------------------------------------------- keypair
 
 #[test]
