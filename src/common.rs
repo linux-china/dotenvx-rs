@@ -266,28 +266,90 @@ pub fn global_key_store_path() -> Option<PathBuf> {
     try_get_dotenvx_home().map(|home| home.join(".env.keys.json"))
 }
 
+/// File name of the key store at the root of a USB volume, the same on macOS and Linux.
+const USB_KEY_STORE_FILE_NAME: &str = ".dotenv.keys.json";
+
 /// Key store on a USB disk, used as a read-only fallback of the global key store.
 #[cfg(target_os = "macos")]
 fn find_key_store_from_usb_disk() -> Option<PathBuf> {
-    let key_store_path = PathBuf::from("/Volumes/Dotenvx/.dotenv.keys.json");
+    let key_store_path = PathBuf::from("/Volumes/Dotenvx").join(USB_KEY_STORE_FILE_NAME);
     key_store_path.exists().then_some(key_store_path)
 }
 
+/// Key store on a USB disk (Linux): `<mount point>/.dotenv.keys.json` (or the legacy
+/// `<mount point>/.dotenv/.env.keys.json`) on a volume whose device is a USB device, i.e. one
+/// listed under `/dev/disk/by-id/usb-*`. A plain `/dev/sd*` device is not enough, internal SATA/SCSI
+/// disks are `/dev/sd*` too (review S9).
 #[cfg(target_os = "linux")]
 fn find_key_store_from_usb_disk() -> Option<PathBuf> {
-    let file_content = std::fs::read_to_string("/proc/mounts").ok()?;
-    for line in file_content.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if let [device, mount_point, ..] = parts.as_slice()
-            && (device.contains("/dev/sd") || device.contains("/dev/disk/by-id/usb"))
+    let usb_devices: std::collections::HashSet<PathBuf> = std::fs::read_dir("/dev/disk/by-id")
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("usb-"))
+        .filter_map(|entry| std::fs::canonicalize(entry.path()).ok())
+        .collect();
+    if usb_devices.is_empty() {
+        return None;
+    }
+    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    parse_proc_mounts(&mounts)
+        .into_iter()
+        .filter(|(device, _)| {
+            std::fs::canonicalize(device).is_ok_and(|device| usb_devices.contains(&device))
+        })
+        .flat_map(|(_, mount_point)| {
+            let mount_point = PathBuf::from(mount_point);
+            [
+                mount_point.join(USB_KEY_STORE_FILE_NAME),
+                mount_point.join(".dotenv").join(".env.keys.json"),
+            ]
+        })
+        .find(|file| file.is_file())
+}
+
+/// `(device, mount point)` pairs of `/proc/mounts`, with the octal escapes (`\040` for a space,
+/// `\011`, `\012`, `\134`) decoded.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_mounts(content: &str) -> Vec<(String, String)> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let device = fields.next()?;
+            let mount_point = fields.next()?;
+            Some((
+                unescape_mount_field(device),
+                unescape_mount_field(mount_point),
+            ))
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mount_field(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
         {
-            let file = PathBuf::from(format!("{mount_point}/.dotenv/.env.keys.json"));
-            if file.exists() {
-                return Some(file);
+            let value = (bytes[i + 1] - b'0') as u32 * 64
+                + (bytes[i + 2] - b'0') as u32 * 8
+                + (bytes[i + 3] - b'0') as u32;
+            if let Ok(byte) = u8::try_from(value) {
+                out.push(byte);
+                i += 4;
+                continue;
             }
         }
+        out.push(bytes[i]);
+        i += 1;
     }
-    None
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -401,6 +463,24 @@ pub fn find_private_key_with_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_proc_mounts_unescapes_fields() {
+        let content = "/dev/sdb1 /media/me/My\\040Disk vfat rw 0 0\n\
+                       /dev/sda2 / ext4 rw 0 0\n\
+                       tab\\011dev /a\\134b x rw 0 0\n\
+                       short\n\
+                       /dev/x /trailing\\04 x rw 0 0\n";
+        assert_eq!(
+            parse_proc_mounts(content),
+            vec![
+                ("/dev/sdb1".to_owned(), "/media/me/My Disk".to_owned()),
+                ("/dev/sda2".to_owned(), "/".to_owned()),
+                ("tab\tdev".to_owned(), "/a\\b".to_owned()),
+                ("/dev/x".to_owned(), "/trailing\\04".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn test_profile_name_from_env_lookup() {

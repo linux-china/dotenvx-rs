@@ -318,6 +318,16 @@ the password.
 **Attention**: You should remember the password, and it will be used by `dotenvx --unseal` to decrypt the
 `$HOME/.env.keys.aes` file.
 
+**Key store on a USB disk**: when a private key is not found in `$HOME/.dotenvx/.env.keys.json`, dotenvx also looks
+for a read-only key store named `.dotenv.keys.json` at the root of a USB disk (same format as `.env.keys.json`), so
+you can keep the private keys on a USB disk instead of the machine:
+
+- macOS: `/Volumes/Dotenvx/.dotenv.keys.json` (a volume named `Dotenvx`).
+- Linux: `<mount point>/.dotenv.keys.json` on any mounted USB volume (a device listed under `/dev/disk/by-id/usb-*`),
+  e.g. `/media/$USER/Dotenvx/.dotenv.keys.json`. The legacy path `<mount point>/.dotenv/.env.keys.json` is still read.
+
+Every private key found there is verified against the `DOTENV_PUBLIC_KEY` of the `.env` file before it is used.
+
 **File permissions**: On Unix, dotenvx writes every file that holds private keys or decrypted plaintext with `0600`
 (owner read/write only) permissions, so other users on the same machine cannot read them. This applies to
 `$HOME/.dotenvx/.env.keys.json`, `.env.keys` files, the sealed `.aes` files, and the plaintext output of
