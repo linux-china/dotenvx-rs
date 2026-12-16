@@ -1,0 +1,18 @@
+{
+  "version": "0.1.0",
+  "metadata": {
+    "uuid": "01a05b2f-a624-73ea-b56a-5ed7d554206c"
+  },
+  "keys": {
+    "02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0": {
+      "public_key": "02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0",
+      "private_key": "9e70188d351c25d0714929205df9b8f4564b6b859966bdae7aef7f752a749d8b",
+      "path": null,
+      "group": null,
+      "name": null,
+      "profile": null,
+      "comment": null,
+      "timestamp": "2026-09-05T20:13:54.252135+08:00"
+    }
+  }
+}
