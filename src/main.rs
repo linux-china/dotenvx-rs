@@ -206,13 +206,24 @@ fn prompt_password(prompt: &str) -> Option<String> {
     }
 }
 
+/// The only password rule of `--seal` / `--unseal` (review §3.17): a password that is empty or
+/// only whitespace is never used to seal a new file. It is checked when sealing only: `--unseal`
+/// tries the password as typed, because v0.3.1 and earlier sealed with any password (blank ones
+/// included) and those files must still open. A wrong password fails the decryption anyway.
+fn check_seal_password(password: &str) -> Result<(), &'static str> {
+    if password.trim().is_empty() {
+        return Err("Password must not be empty or only whitespace.");
+    }
+    Ok(())
+}
+
 /// Seal the key files, returns `false` when anything failed.
 fn encrypt_env_keys_file() -> bool {
     let Some(password) = prompt_password("Your password: ") else {
         return false;
     };
-    if password.trim().is_empty() {
-        eprintln!("Password must not be empty. Nothing changed.");
+    if let Err(e) = check_seal_password(&password) {
+        eprintln!("{e} Nothing changed.");
         return false;
     }
     let Some(password_confirm) = prompt_password("Password again: ") else {
@@ -292,13 +303,10 @@ fn warn_env_keys_conflicts(conflicts: &[String]) {
 
 /// Unseal the key files, returns `false` when anything failed.
 fn decrypt_env_keys_file() -> bool {
+    // no `check_seal_password` here: files sealed before the rule existed may use a blank password
     let Some(password) = prompt_password("Your password: ") else {
         return false;
     };
-    if password.is_empty() {
-        eprintln!("Password must not be empty.");
-        return false;
-    }
     let mut succeeded = true;
     let home_dir = home_dir_or_exit();
     let encrypted_file_path = home_dir.join(".env.keys.aes");
@@ -395,6 +403,37 @@ mod seal_tests {
         let text = std::fs::read_to_string(&keys)?;
         for expected in ["k1", "k2", "k3"] {
             assert!(text.contains(expected), "{expected} missing in {text}");
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// review §3.17: one rule for blank passwords, applied when sealing only
+    #[test]
+    fn test_check_seal_password() {
+        for blank in ["", " ", "\t", " \n "] {
+            assert!(check_seal_password(blank).is_err(), "{blank:?}");
+        }
+        for ok in ["p", " p ", "pass word"] {
+            assert!(check_seal_password(ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    /// review §3.17: files sealed with a blank password by v0.3.1 and earlier still unseal
+    #[test]
+    fn test_unseal_accepts_legacy_blank_password() -> anyhow::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("dotenvx-unseal-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let keys = dir.join(".env.keys");
+        let aes = dir.join(".env.keys.aes");
+        for password in ["", "   "] {
+            let _ = std::fs::remove_file(&aes);
+            // what `--seal` of v0.3.1 did: encrypt with the password as typed
+            encrypt_bytes_to_file(b"DOTENV_PRIVATE_KEY=\"k1\"\n", &aes, password)?;
+            let _ = std::fs::remove_file(&keys);
+            unseal_env_keys(&aes, &keys, password)?;
+            assert!(std::fs::read_to_string(&keys)?.contains("k1"), "{password:?}");
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
