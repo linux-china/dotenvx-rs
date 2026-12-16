@@ -225,9 +225,11 @@ const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 
-/// Argon2 parameters used when writing new files.
-const KDF_M_COST: u32 = 19 * 1024;
-const KDF_T_COST: u32 = 2;
+/// Argon2 parameters used when writing new files (review S8): m=64 MiB, t=3, p=1, above the
+/// OWASP minimum (m=19 MiB, t=2) that files written up to v0.3.x use. The header records them,
+/// so older v1 files (m=19 MiB, t=2) and legacy files still decrypt with their own parameters.
+const KDF_M_COST: u32 = 64 * 1024;
+const KDF_T_COST: u32 = 3;
 const KDF_P_COST: u32 = 1;
 
 /// Argon2 parameters of the legacy (header-less) format, pinned forever.
@@ -707,6 +709,35 @@ mod tests {
         assert_eq!(read_u32_le(&encrypted[12..16]), KDF_P_COST);
         assert_eq!(decrypt_bytes(&encrypted, "pwd")?, b"secret data");
         assert!(decrypt_bytes(&encrypted, "wrong").is_err());
+        Ok(())
+    }
+
+    /// review S8: new files use stronger parameters than the old v1 default (m=19 MiB, t=2)
+    #[test]
+    fn test_kdf_params_for_new_files() {
+        assert_eq!((KDF_M_COST, KDF_T_COST, KDF_P_COST), (64 * 1024, 3, 1));
+        const { assert!(KDF_M_COST <= MAX_M_COST && KDF_T_COST <= MAX_T_COST) };
+    }
+
+    /// review S8: a v1 file written with the old default parameters (m=19 MiB, t=2) still decrypts
+    #[test]
+    fn test_decrypt_v1_with_old_default_params() -> TestResult {
+        let (m, t, p) = (19 * 1024u32, 2u32, 1u32);
+        let salt = [3u8; SALT_LEN];
+        let nonce = [5u8; NONCE_LEN];
+        let key = derive_aes_key("pwd", &salt, m, t, p)?;
+        let ct = Aes256Gcm::new(&key)
+            .encrypt(&Nonce::from(nonce), b"old file".as_ref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut file = Vec::new();
+        file.extend_from_slice(b"DXA1");
+        for v in [m, t, p] {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        file.extend_from_slice(&salt);
+        file.extend_from_slice(&nonce);
+        file.extend_from_slice(&ct);
+        assert_eq!(decrypt_bytes(&file, "pwd")?, b"old file");
         Ok(())
     }
 

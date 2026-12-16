@@ -228,6 +228,22 @@ fn check_seal_password(password: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Passwords shorter than this get a warning when sealing (review S8).
+const SEAL_PASSWORD_MIN_RECOMMENDED_LEN: usize = 12;
+
+/// A warning for a weak seal password (review S8): a leaked `.aes` file can be brute-forced
+/// offline, so a short password is worth a warning. It is only a warning, the password is still used.
+fn seal_password_warning(password: &str) -> Option<String> {
+    let len = password.trim().chars().count();
+    if len < SEAL_PASSWORD_MIN_RECOMMENDED_LEN {
+        return Some(format!(
+            "Warning: the password has only {len} characters. A leaked .aes file can be attacked offline, \
+             a password of at least {SEAL_PASSWORD_MIN_RECOMMENDED_LEN} characters (or a passphrase of several words) is recommended."
+        ));
+    }
+    None
+}
+
 /// Seal the key files, returns `false` when anything failed.
 fn encrypt_env_keys_file() -> bool {
     let home_dir = home_dir_or_exit();
@@ -250,6 +266,9 @@ fn encrypt_env_keys_file() -> bool {
     if let Err(e) = check_seal_password(&password) {
         eprintln!("{e} Nothing changed.");
         return false;
+    }
+    if let Some(warning) = seal_password_warning(&password) {
+        eprintln!("{warning}");
     }
     let Some(password_confirm) = prompt_password("Password again: ") else {
         return false;
@@ -449,6 +468,21 @@ mod seal_tests {
         }
         for ok in ["p", " p ", "pass word"] {
             assert!(check_seal_password(ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    /// review S8: short seal passwords get a warning, long ones do not
+    #[test]
+    fn test_seal_password_warning() {
+        for short in ["p", "short pass", " 12345678901 ", "密码密码密码"] {
+            assert!(seal_password_warning(short).is_some(), "{short:?}");
+        }
+        for ok in [
+            "123456789012",
+            "correct horse battery staple",
+            "密码密码密码密码密码密码",
+        ] {
+            assert!(seal_password_warning(ok).is_none(), "{ok:?}");
         }
     }
 
