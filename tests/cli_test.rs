@@ -2505,44 +2505,126 @@ fn private_key_names(content: &str) -> Vec<String> {
 
 #[test]
 fn dollar_values_survive_encrypt_decrypt_and_run() {
-    // review §1.1: values are encrypted as written, `$` is never expanded
+    // review §1.1: values are encrypted as written, `$` is never expanded before encryption.
+    // review §2.2: `run` gives the same values before `encrypt`, after it and after `decrypt`:
+    // an unescaped reference still expands, an escaped `\$` or a single quoted `$` stays literal
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    let header = sb.read(".env");
+    let plain = "BASE_DIR=/opt/app\nA_PASSWORD=pa$$word\nC_TOKEN=${BASE_DIR}/bin\n\
+                 D_SECRET='single ${X}'\nE_PASSWORD=\"pa\\$\\$word\"\nROOT=/srv\nF_URL=$ROOT/x # note\n";
+    sb.write(".env", &format!("{header}{plain}"));
+    let script =
+        r#"printf '%s|%s|%s|%s|%s' "$A_PASSWORD" "$C_TOKEN" "$D_SECRET" "$E_PASSWORD" "$F_URL""#;
+    let expected = "pa|/opt/app/bin|single ${X}|pa$$word|/srv/x";
+    assert_eq!(sb.ok(&["run", "--", "sh", "-c", script]), expected);
+
+    sb.ok(&["encrypt"]);
+    let encrypted = sb.read(".env");
+    for key in [
+        "BASE_DIR",
+        "A_PASSWORD",
+        "C_TOKEN",
+        "D_SECRET",
+        "E_PASSWORD",
+        "F_URL",
+    ] {
+        let raw = raw_value(&encrypted, key).unwrap();
+        assert!(raw.starts_with("encrypted:"), "{key}: {encrypted}");
+    }
+    assert_eq!(sb.ok(&["run", "--", "sh", "-c", script]), expected);
+    // the values as written, references not expanded, no template marker
+    let json = parse_json(&sb.ok(&["decrypt", "--stdout", "--format", "json"]));
+    assert_eq!(json["A_PASSWORD"], "pa$$word");
+    assert_eq!(json["C_TOKEN"], "${BASE_DIR}/bin");
+    assert_eq!(json["D_SECRET"], "single ${X}");
+    assert_eq!(json["E_PASSWORD"], "pa$$word");
+    assert_eq!(json["F_URL"], "$ROOT/x");
+    // `get` prints the raw value double quoted, like for a plain value
+    assert_eq!(
+        sb.ok(&["get", "C_TOKEN"]).trim(),
+        r#"C_TOKEN="\${BASE_DIR}/bin""#
+    );
+
+    // decrypt in place: a reference is written back as it was written, still a reference
+    sb.ok(&["decrypt"]);
+    let decrypted = sb.read(".env");
+    assert!(decrypted.contains("\nA_PASSWORD=pa$$word\n"), "{decrypted}");
+    assert!(
+        decrypted.contains("\nC_TOKEN=${BASE_DIR}/bin\n"),
+        "{decrypted}"
+    );
+    assert!(
+        decrypted.contains("\nD_SECRET=\"single \\${X}\"\n"),
+        "{decrypted}"
+    );
+    assert!(
+        decrypted.contains("\nE_PASSWORD=\"pa\\$\\$word\"\n"),
+        "{decrypted}"
+    );
+    assert!(
+        decrypted.contains("\nF_URL=$ROOT/x # note\n"),
+        "{decrypted}"
+    );
+    assert_eq!(sb.ok(&["run", "--", "sh", "-c", script]), expected);
+
+    // and once more around
+    sb.ok(&["encrypt"]);
+    assert_eq!(sb.ok(&["run", "--", "sh", "-c", script]), expected);
+    sb.ok(&["decrypt"]);
+    assert_eq!(sb.ok(&["run", "--", "sh", "-c", script]), expected);
+}
+
+#[test]
+fn dollar_literals_encrypted_before_templates_stay_literal() {
+    // review §2.2: a ciphertext without the template marker (every ciphertext made before
+    // templates existed, `set`, ...) is a literal, its `$` are never expanded
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    sb.ok(&["set", "DB_PASSWORD", "pa$$word"]);
+    sb.ok(&["set", "API_TOKEN", "$HOME/bin"]);
+    let script = r#"printf '%s|%s' "$DB_PASSWORD" "$API_TOKEN""#;
+    assert_eq!(
+        sb.ok(&["run", "--", "sh", "-c", script]),
+        "pa$$word|$HOME/bin"
+    );
+    sb.ok(&["decrypt"]);
+    let decrypted = sb.read(".env");
+    assert!(
+        decrypted.contains("DB_PASSWORD=\"pa\\$\\$word\""),
+        "{decrypted}"
+    );
+    assert!(
+        decrypted.contains("API_TOKEN=\"\\$HOME/bin\""),
+        "{decrypted}"
+    );
+    assert_eq!(
+        sb.ok(&["run", "--", "sh", "-c", script]),
+        "pa$$word|$HOME/bin"
+    );
+}
+
+#[test]
+fn rotate_and_sync_keep_references_in_encrypted_values() {
+    // review §2.2: re-encrypting a template keeps it a template
     let sb = Sandbox::new();
     sb.ok(&["init"]);
     sb.write(
         ".env",
         &format!(
-            "{}A_PASSWORD=pa$$word\nB_PASSWORD=\"pa$word\"\nC_TOKEN=$HOME/bin\nD_SECRET='single ${{X}}'\n",
+            "{}BASE_DIR=/opt\nAPI_TOKEN=${{BASE_DIR}}/t\n",
             sb.read(".env")
         ),
     );
     sb.ok(&["encrypt"]);
-    let encrypted = sb.read(".env");
-    for key in ["A_PASSWORD", "B_PASSWORD", "C_TOKEN", "D_SECRET"] {
-        let raw = raw_value(&encrypted, key).unwrap();
-        assert!(raw.starts_with("encrypted:"), "{key}: {encrypted}");
-    }
-    let json = parse_json(&sb.ok(&["decrypt", "--stdout", "--format", "json"]));
-    assert_eq!(json["A_PASSWORD"], "pa$$word");
-    assert_eq!(json["B_PASSWORD"], "pa$word");
-    assert_eq!(json["C_TOKEN"], "$HOME/bin");
-    assert_eq!(json["D_SECRET"], "single ${X}");
-
-    // `run` injects the decrypted values verbatim
-    let out = sb.ok(&[
-        "run",
-        "--",
-        "sh",
-        "-c",
-        r#"printf '%s|%s|%s' "$A_PASSWORD" "$B_PASSWORD" "$C_TOKEN""#,
-    ]);
-    assert_eq!(out, "pa$$word|pa$word|$HOME/bin");
-
-    // decrypt in place, then encrypt again: still the same values
-    sb.ok(&["decrypt"]);
-    sb.ok(&["encrypt"]);
-    let json = parse_json(&sb.ok(&["decrypt", "--stdout", "--format", "json"]));
-    assert_eq!(json["A_PASSWORD"], "pa$$word");
-    assert_eq!(json["C_TOKEN"], "$HOME/bin");
+    sb.ok(&["rotate"]);
+    let script = r#"printf %s "$API_TOKEN""#;
+    assert_eq!(sb.ok(&["run", "--", "sh", "-c", script]), "/opt/t");
+    sb.ok(&["sync", ".env", ".env.copy"]);
+    assert_eq!(
+        sb.ok(&["run", "-f", ".env.copy", "--", "sh", "-c", script]),
+        "/opt/t"
+    );
 }
 
 #[test]

@@ -41,18 +41,125 @@ impl<R: Read> Iterator for Iter<R> {
     type Item = Result<(String, String)>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.next_entry()
+            .map(|entry| entry.map(|entry| (entry.key, entry.value)))
+    }
+}
+
+impl<R: Read> Iter<R> {
+    /// The next entry, with the source text of its value
+    fn next_entry(&mut self) -> Option<Result<Entry>> {
         loop {
             let line = match self.lines.next()? {
                 Ok(line) => line,
                 Err(err) => return Some(Err(err)),
             };
-            match parse_line(&line) {
+            match parse_entry(&line) {
                 Ok(Some(entry)) => return Some(Ok(entry)),
                 Ok(None) => {}
                 Err(err) => return Some(Err(err)),
             }
         }
     }
+
+    /// Iterate [`Entry`] items instead of `(key, raw value)` pairs.
+    pub fn entries(self) -> impl Iterator<Item = Result<Entry>> {
+        let mut iter = self;
+        std::iter::from_fn(move || iter.next_entry())
+    }
+}
+
+/// An entry of a `.env` file: its key, its raw value (quotes and escapes resolved, `$` not
+/// expanded) and the source text of the value as written after `=` (quotes included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub key: String,
+    pub value: String,
+    pub source: String,
+}
+
+impl Entry {
+    /// The plaintext to encrypt for this entry, see [`plaintext_to_encrypt`].
+    pub fn plaintext_to_encrypt(&self) -> String {
+        plaintext_to_encrypt(&self.source, &self.value)
+    }
+}
+
+/// Marks a decrypted plaintext as a *template*: the rest of the plaintext is the source text of a
+/// value with `$VAR` / `${VAR}` references, as written in the `.env` file (review §2.2).
+///
+/// A plaintext without it is a literal value and is never expanded, so every ciphertext made
+/// before templates existed (`pa$$word`, ...) keeps its value. NUL can't occur in an environment
+/// variable, so no literal value can start with it.
+pub const TEMPLATE_PREFIX: &str = "\0dotenvx-template\0";
+
+/// The plaintext to encrypt for a value written as `source` in a `.env` file, whose raw value
+/// (as [`from_read_iter`] gives it) is `value`.
+///
+/// Loading a plain value expands its unescaped `$VAR` / `${VAR}`. To keep that meaning once the
+/// value is encrypted, such a value is encrypted as a template, [`TEMPLATE_PREFIX`] + `source`,
+/// which is expanded after decryption with the same rules (review §2.2). Any other value is
+/// encrypted as `value`, a literal. So is a value that dotenvy can't expand (e.g. `"pa$word"`:
+/// in dotenvy a `$NAME` reference swallows the closing quote): loading it as plain text fails,
+/// the literal is the only meaning it can have.
+pub fn plaintext_to_encrypt(source: &str, value: &str) -> String {
+    if !has_substitution(source) {
+        return value.to_owned();
+    }
+    match parse_value_substituted_with_end(source, &|_| String::new()) {
+        // without the trailing ` #comment`: `encrypt` keeps it in the file, next to the ciphertext
+        Ok((_, end)) => format!("{TEMPLATE_PREFIX}{}", &source[..end]),
+        Err(_) => value.to_owned(),
+    }
+}
+
+/// The source text of a template plaintext (see [`TEMPLATE_PREFIX`]), `None` for a literal.
+pub fn template_source(plaintext: &str) -> Option<&str> {
+    plaintext.strip_prefix(TEMPLATE_PREFIX)
+}
+
+/// The raw value of a decrypted plaintext, like [`from_read_iter`] gives it for a plain value:
+/// a template is parsed without expanding its references, a literal is returned as is.
+/// This is what is shown to people (`get`, `decrypt --stdout`, ...), never the marker.
+pub fn raw_value_of_plaintext(plaintext: &str) -> String {
+    match template_source(plaintext) {
+        // a template was checked when it was encrypted; a broken one is shown as written
+        Some(source) => parse_value(source).unwrap_or_else(|_| source.to_owned()),
+        None => plaintext.to_owned(),
+    }
+}
+
+/// Whether loading the value written as `source` substitutes something: an unescaped `$` outside
+/// single quotes. This follows dotenvy's `parse_value` up to the first such `$`.
+fn has_substitution(source: &str) -> bool {
+    let mut strong_quote = false;
+    let mut weak_quote = false;
+    let mut escaped = false;
+    for c in source.chars() {
+        if escaped {
+            escaped = false;
+        } else if strong_quote {
+            strong_quote = c != '\'';
+        } else if c == '$' {
+            return true;
+        } else if weak_quote {
+            match c {
+                '"' => weak_quote = false,
+                '\\' => escaped = true,
+                _ => {}
+            }
+        } else {
+            match c {
+                '\'' => strong_quote = true,
+                '"' => weak_quote = true,
+                '\\' => escaped = true,
+                // the end of the value, a ` #comment` may follow
+                ' ' | '\t' => return false,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 struct QuotedLines<B> {
@@ -160,6 +267,16 @@ fn parse_line(original_line: &str) -> Result<Option<(String, String)>> {
     parse_line_with(original_line, parse_value)
 }
 
+/// `parse_line`, with the source text of the value
+fn parse_entry(original_line: &str) -> Result<Option<Entry>> {
+    let mut source = String::new();
+    let entry = parse_line_with(original_line, |input| {
+        source = input.to_owned();
+        parse_value(input)
+    })?;
+    Ok(entry.map(|(key, value)| Entry { key, value, source }))
+}
+
 /// `parse_line` with the value parsed by `parse_value`
 fn parse_line_with(
     original_line: &str,
@@ -227,7 +344,9 @@ fn parse_line_with(
 /// when it returns `Some(value)`, that value is the entry's value as is, without substitution, and
 /// later references to the key see it. This is how encrypted values are decrypted *before* they
 /// are referenced, so `URL=https://u:${SECRET}@host` gets the plaintext of `SECRET`, never its
-/// ciphertext (review §1.1).
+/// ciphertext (review §1.1). A returned template (see [`TEMPLATE_PREFIX`]) is the exception: its
+/// source is expanded like a plain value, so an encrypted `P=$HOME/bin` still gets `$HOME`
+/// (review §2.2).
 pub fn parse_expanded<R: Read>(
     mut reader: R,
     env_lookup: impl Fn(&str) -> Option<String>,
@@ -247,18 +366,19 @@ pub fn parse_expanded<R: Read>(
         let Some((key, raw_value)) = parse_line(&line)? else {
             continue;
         };
+        let resolve = |name: &str| {
+            env_lookup(name)
+                .or_else(|| substitution_data.get(name).cloned())
+                .unwrap_or_default()
+        };
         let value = match literal(&key, &raw_value)? {
-            Some(value) => value,
-            None => {
-                let resolve = |name: &str| {
-                    env_lookup(name)
-                        .or_else(|| substitution_data.get(name).cloned())
-                        .unwrap_or_default()
-                };
-                parse_line_with(&line, |input| parse_value_substituted(input, &resolve))?
-                    .map(|(_, value)| value)
-                    .unwrap_or_default()
-            }
+            Some(value) => match template_source(&value) {
+                Some(source) => parse_value_substituted(source, &resolve)?,
+                None => value,
+            },
+            None => parse_line_with(&line, |input| parse_value_substituted(input, &resolve))?
+                .map(|(_, value)| value)
+                .unwrap_or_default(),
         };
         substitution_data.insert(key.clone(), value.clone());
         items.push((key, value));
@@ -276,6 +396,16 @@ enum SubstitutionMode {
 /// dotenvy 0.15's `parse_value`, with substitution: `resolve` gives the value of a name.
 /// Kept as is, quirks included (`$NAME` takes alphanumeric characters only, `_` ends it).
 fn parse_value_substituted(input: &str, resolve: &dyn Fn(&str) -> String) -> Result<String> {
+    parse_value_substituted_with_end(input, resolve).map(|(value, _)| value)
+}
+
+/// [`parse_value_substituted`], with the byte length of the value in `input`: what follows it is
+/// whitespace and an optional ` #comment`.
+fn parse_value_substituted_with_end(
+    input: &str,
+    resolve: &dyn Fn(&str) -> String,
+) -> Result<(String, usize)> {
+    let mut value_end = input.len();
     let mut strong_quote = false; // '
     let mut weak_quote = false; // "
     let mut escaped = false;
@@ -284,7 +414,7 @@ fn parse_value_substituted(input: &str, resolve: &dyn Fn(&str) -> String) -> Res
     let mut substitution_mode = SubstitutionMode::None;
     let mut substitution_name = String::new();
 
-    for (index, c) in input.chars().enumerate() {
+    for (index, (byte_index, c)) in input.char_indices().enumerate() {
         if expecting_end {
             if c == ' ' || c == '\t' {
                 continue;
@@ -353,6 +483,7 @@ fn parse_value_substituted(input: &str, resolve: &dyn Fn(&str) -> String) -> Res
             escaped = true;
         } else if c == ' ' || c == '\t' {
             expecting_end = true;
+            value_end = byte_index;
         } else {
             output.push(c);
         }
@@ -363,7 +494,7 @@ fn parse_value_substituted(input: &str, resolve: &dyn Fn(&str) -> String) -> Res
         Err(Error::LineParse(input.to_owned(), len.saturating_sub(1)))
     } else {
         output.push_str(&resolve(&substitution_name));
-        Ok(output)
+        Ok((output, value_end))
     }
 }
 
@@ -476,6 +607,70 @@ SQ='it''s'
             .collect::<Result<_>>()
             .unwrap();
         assert_eq!(parse_str(content).unwrap(), expected);
+    }
+
+    /// review §2.2: which values are encrypted as templates
+    #[test]
+    fn test_plaintext_to_encrypt() {
+        let plaintext = |line: &str| {
+            let entry = from_read_iter(line.as_bytes())
+                .entries()
+                .next()
+                .unwrap()
+                .unwrap();
+            entry.plaintext_to_encrypt()
+        };
+        let template = |source: &str| format!("{TEMPLATE_PREFIX}{source}");
+        assert_eq!(plaintext("A=$HOME/bin"), template("$HOME/bin"));
+        assert_eq!(plaintext("A=pa$$word"), template("pa$$word"));
+        assert_eq!(plaintext("A=\"[${X}]\""), template("\"[${X}]\""));
+        // the trailing comment is not part of the value
+        assert_eq!(plaintext("A=${X}/y   # note"), template("${X}/y"));
+        assert_eq!(plaintext("A='${X}' # note"), "${X}");
+        // literals: no `$`, single quoted or escaped
+        assert_eq!(plaintext("A=plain # note"), "plain");
+        assert_eq!(plaintext("A='$HOME'"), "$HOME");
+        assert_eq!(plaintext("A=\"pa\\$\\$word\""), "pa$$word");
+        assert_eq!(plaintext("A=pa\\$word"), "pa$word");
+        // dotenvy can't load it (`$word` swallows the closing quote): a literal
+        assert_eq!(plaintext("A=\"pa$word\""), "pa$word");
+        assert!(dotenvy::from_read_iter("A=\"pa$word\"".as_bytes()).any(|e| e.is_err()));
+    }
+
+    /// review §2.2: a template loads exactly like the plain value it was made of
+    #[test]
+    fn test_templates_expand_like_dotenvy() {
+        let content = "BASE=/opt\nA=$BASE/bin\nB=${BASE}/x\nC=\"[${BASE}] \\$BASE\"\nD='$BASE'\n\
+                       E=pa$$word\nF=\\$BASE\nG=$BASE_DIR\nH=${MISSING}-\nI=$BASE # note\n\
+                       J=\"multi\nline ${BASE}\"\nK=x$\n";
+        let expected: Vec<(String, String)> = dotenvy::from_read_iter(content.as_bytes())
+            .collect::<Result<_>>()
+            .unwrap();
+        // every value as if it was decrypted from its encryption
+        let entries: HashMap<String, String> = from_read_iter(content.as_bytes())
+            .entries()
+            .map(|entry| entry.map(|entry| (entry.key.clone(), entry.plaintext_to_encrypt())))
+            .collect::<Result<_>>()
+            .unwrap();
+        let loaded = parse_expanded(
+            content.as_bytes(),
+            |_| None,
+            |key, _| Ok(Some(entries[key].clone())),
+        )
+        .unwrap();
+        assert_eq!(loaded, expected);
+        // a literal is never expanded, a template shows its raw value
+        assert_eq!(entries["E"], format!("{TEMPLATE_PREFIX}pa$$word"));
+        assert_eq!(raw_value_of_plaintext(&entries["E"]), "pa$$word");
+        assert_eq!(raw_value_of_plaintext(&entries["C"]), "[${BASE}] $BASE");
+        assert_eq!(raw_value_of_plaintext("pa$$word"), "pa$$word");
+        let literal = parse_expanded(
+            "A=x\n".as_bytes(),
+            |_| None,
+            |_, _| Ok(Some("$HOME".to_owned())),
+        )
+        .unwrap();
+        assert_eq!(literal, [("A".to_owned(), "$HOME".to_owned())]);
     }
 
     #[test]

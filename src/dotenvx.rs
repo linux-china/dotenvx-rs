@@ -126,7 +126,9 @@ fn read_content<R: Read>(mut reader: R) -> dotenvy::Result<String> {
 ///
 /// Values are decrypted **before** they are referenced, so `URL=https://u:${SECRET}@host`
 /// gets the plaintext of an encrypted `SECRET`, never `encrypted:...` (review §1.1).
-/// A decrypted value is used as is: its own `$` are not expanded (see review §2.2).
+/// A decrypted literal is used as is: its own `$` are not expanded (`pa$$word` stays). A
+/// decrypted template, the encryption of a value with `$VAR` references, is expanded like the
+/// plain value was, see [`crate::raw_env::TEMPLATE_PREFIX`] (review §2.2).
 ///
 /// `private_key` is only called when there is an encrypted value: a plain file needs no key
 /// (review §1.4, #12), and it is called at most once.
@@ -322,6 +324,10 @@ fn check_and_decrypt(
 
 /// decrypt dotenvx encrypted item with the given private key
 /// the encrypted text can be with or without the "encrypted:" prefix
+///
+/// The plaintext is returned as encrypted: the encryption of a value with `$VAR` references
+/// starts with [`crate::raw_env::TEMPLATE_PREFIX`], use
+/// [`crate::raw_env::raw_value_of_plaintext`] for the value as written in the file.
 pub fn decrypt_dotenvx_item(private_key: &str, encrypted_text: &str) -> dotenvy::Result<String> {
     let base64_text = encrypted_text
         .strip_prefix("encrypted:")
@@ -550,10 +556,19 @@ mod tests {
         let pk_hex = hex::encode(pk.serialize_compressed());
         let secret = encrypt_dotenvx_item(&pk_hex, "hunter2").unwrap();
         let dollar = encrypt_dotenvx_item(&pk_hex, "pa$$word").unwrap();
+        let template = encrypt_dotenvx_item(
+            &pk_hex,
+            &format!(
+                "{}${{SOME_ENV}}/$SECRET/bin",
+                crate::raw_env::TEMPLATE_PREFIX
+            ),
+        )
+        .unwrap();
         let content = format!(
             "DOTENV_PUBLIC_KEY={pk_hex}\nSECRET=\"{secret}\"\nURL=https://u:${{SECRET}}@host\n\
              BARE=$SECRET/x\nQUOTED=\"[${{SECRET}}]\"\nSINGLE='${{SECRET}}'\nESCAPED=\\$SECRET\n\
-             DOLLAR={dollar}\nUSES_DOLLAR=${{DOLLAR}}\nFROM_ENV=${{SOME_ENV}}-$MISSING-\n"
+             DOLLAR={dollar}\nUSES_DOLLAR=${{DOLLAR}}\nFROM_ENV=${{SOME_ENV}}-$MISSING-\n\
+             TEMPLATE={template}\n"
         );
         let env = |name: &str| match name {
             "DOTENV_PRIVATE_KEY" => Some(sk_hex.clone()),
@@ -571,9 +586,11 @@ mod tests {
         assert_eq!(items["QUOTED"], "[hunter2]");
         assert_eq!(items["SINGLE"], "${SECRET}");
         assert_eq!(items["ESCAPED"], "$SECRET");
-        // a decrypted value is used verbatim, also when it is referenced
+        // a decrypted literal is used verbatim, also when it is referenced
         assert_eq!(items["DOLLAR"], "pa$$word");
         assert_eq!(items["USES_DOLLAR"], "pa$$word");
+        // a decrypted template is expanded like the plain value was (review §2.2)
+        assert_eq!(items["TEMPLATE"], "env/hunter2/bin");
         assert_eq!(items["FROM_ENV"], "env--");
         assert!(items.values().all(|value| !value.contains("encrypted:")));
     }

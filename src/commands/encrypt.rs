@@ -303,14 +303,16 @@ pub fn encrypt_env_entries(
             return Err(e);
         }
     } else {
-        for item in dotenvx_rs::raw_env::from_path_iter(env_file)? {
-            let (key, value) = &item?;
+        for entry in dotenvx_rs::raw_env::from_path_iter(env_file)?.entries() {
+            let entry = entry?;
             // encrypt the value if it is not already encrypted or key contains _PLAIN
-            if !key.contains("_PLAIN") && !value.starts_with("encrypted:") {
-                let encrypted_text = encrypt_env_item(public_key, value)?;
-                entries.push((key.clone(), encrypted_text));
+            if !entry.key.contains("_PLAIN") && !entry.value.starts_with("encrypted:") {
+                // a value with `$VAR` references is encrypted as a template, so that it is still
+                // expanded when loaded (review §2.2)
+                let encrypted_text = encrypt_env_item(public_key, &entry.plaintext_to_encrypt())?;
+                entries.push((entry.key, encrypted_text));
             } else {
-                entries.push((key.clone(), value.clone()));
+                entries.push((entry.key, entry.value));
             }
         }
     }

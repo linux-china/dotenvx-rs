@@ -1,9 +1,9 @@
-use crate::commands::crypt_util::{EcKeyPair, decrypt_env_item, encrypt_env_item};
-use crate::commands::decrypt::{parse_env_entry, read_env_items};
+use crate::commands::crypt_util::{EcKeyPair, decrypt_env_item_plaintext, encrypt_env_item};
+use crate::commands::decrypt::{parse_env_entry_plaintext, read_env_items, read_env_plaintexts};
 use crate::commands::encrypt::inline_comment;
 use crate::commands::model::KeyPair;
 use crate::commands::{
-    construct_env_file_header, dotenv_double_quote, entry_line_count, get_dotenvx_home,
+    construct_env_file_header, dotenv_value_text, entry_line_count, get_dotenvx_home,
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
     get_public_key_name_for_file, is_public_key_name, is_sensitive_key, keys_file_for_env_file,
     line_ending_of, private_key_exists_in_file, properties_escape, resign_env_file_if_signed,
@@ -12,6 +12,7 @@ use crate::commands::{
 use clap::ArgMatches;
 use colored_json::Paint;
 use dotenvx_rs::common::get_profile_name_from_file;
+use dotenvx_rs::raw_env::raw_value_of_plaintext;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -32,14 +33,15 @@ fn source_private_key(source: &str, items: &HashMap<String, String>) -> Option<S
     }
 }
 
-/// The plain value of a raw source value: `encrypted:` values are decrypted with `private_key`.
+/// The plaintext of a source value as [`read_env_plaintexts`] gives it: `encrypted:` values are
+/// decrypted with `private_key`. A template stays a template (review §2.2).
 fn plain_value(key: &str, raw_value: &str, private_key: Option<&str>) -> String {
     if !raw_value.starts_with("encrypted:") {
         return raw_value.to_string();
     }
     // source_private_key() always returns a key when an encrypted value exists
     let private_key = private_key.unwrap_or_default();
-    decrypt_env_item(private_key, raw_value)
+    decrypt_env_item_plaintext(private_key, raw_value)
         .unwrap_or_else(|e| fail(format!("failed to decrypt {key}: {e}")))
 }
 
@@ -139,7 +141,8 @@ fn sync_to_new_target(source: &str, target: &str) {
         match assignment {
             Some((_, key, _)) if is_public_key_name(key) => {}
             Some((prefix, key, value_text)) => {
-                let raw_value = parse_env_entry(&entry_text, is_properties);
+                // a plain value with `$VAR` references is encrypted as a template (review §2.2)
+                let raw_value = parse_env_entry_plaintext(&entry_text, is_properties);
                 let needs_encryption = raw_value
                     .as_deref()
                     .is_some_and(|v| v.starts_with("encrypted:") || is_sensitive_key(key));
@@ -244,8 +247,9 @@ fn skip_front_matter(lines: Vec<&str>) -> Vec<&str> {
 /// Append the keys of `source` that are absent in `target`. A value that is encrypted in `source`
 /// is encrypted with the public key of `target`, never written as plain text (review 1.2).
 fn sync_to_existing_target(source: &str, target: &str) {
-    let source_items =
-        read_env_items(source).unwrap_or_else(|e| fail(format!("failed to parse {source}: {e}")));
+    // plaintexts to encrypt: a plain value with `$VAR` references is a template (review §2.2)
+    let source_items = read_env_plaintexts(source)
+        .unwrap_or_else(|e| fail(format!("failed to parse {source}: {e}")));
     // only the keys of the target are needed: its private key is not required
     let target_items =
         read_env_items(target).unwrap_or_else(|e| fail(format!("failed to parse {target}: {e}")));
@@ -292,11 +296,15 @@ fn sync_to_existing_target(source: &str, target: &str) {
             value
         };
         if target_is_properties {
-            absent_variables.push(format!("{key}={}", properties_escape(&stored_value)));
+            absent_variables.push(format!(
+                "{key}={}",
+                properties_escape(&raw_value_of_plaintext(&stored_value))
+            ));
         } else if stored_value.starts_with("encrypted:") {
             absent_variables.push(format!("{key}=\"{stored_value}\""));
         } else {
-            absent_variables.push(format!("{key}={}", dotenv_double_quote(&stored_value)));
+            // a template is written as it was written in the source (review §2.2)
+            absent_variables.push(format!("{key}={}", dotenv_value_text(&stored_value)));
         }
     }
     if absent_variables.is_empty() {

@@ -1,8 +1,8 @@
-use crate::commands::crypt_util::{decrypt_env_item, decrypt_value};
+use crate::commands::crypt_util::{decrypt_env_item, decrypt_env_item_plaintext, decrypt_value};
 use crate::commands::encrypt::inline_comment;
 use crate::commands::model::EnvFile;
 use crate::commands::{
-    compile_key_patterns, dotenv_double_quote, ending_of, entry_line_count, get_env_file_arg,
+    compile_key_patterns, dotenv_value_text, ending_of, entry_line_count, get_env_file_arg,
     get_private_key, get_private_key_for_file, get_private_key_for_public_key,
     get_public_key_from_text_file, is_encrypted_value_text, is_public_key_name, is_remote_env_file,
     properties_escape, public_key_names_for_file, read_content_from_dotenv_url,
@@ -11,6 +11,7 @@ use crate::commands::{
 use clap::ArgMatches;
 use colored::Colorize;
 use dotenvx_rs::common::get_profile_name_from_file;
+use dotenvx_rs::raw_env::raw_value_of_plaintext;
 use indexmap::IndexMap;
 use java_properties::PropertiesIter;
 use std::collections::{HashMap, VecDeque};
@@ -73,8 +74,9 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             std::process::exit(1);
         }
     };
-    // in file order, a key may occur more than once (review #1)
-    let ordered_entries = match decrypt_env_content_ordered(&env_file, &file_content) {
+    // in file order, a key may occur more than once (review #1); the plaintexts as encrypted,
+    // a template keeps its marker until it is written back (review §2.2)
+    let ordered_entries = match decrypt_env_plaintexts_ordered(&env_file, &file_content) {
         Ok(entries) => entries,
         Err(e) => {
             eprintln!("{}", format!("✘ failed to decrypt {env_file}: {e}").red());
@@ -82,7 +84,10 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         }
     };
     // file order, a duplicated key keeps its first position and its last value (review §3.17)
-    let mut entries: IndexMap<String, String> = ordered_entries.iter().cloned().collect();
+    let mut entries: IndexMap<String, String> = ordered_entries
+        .iter()
+        .map(|(key, plaintext)| (key.clone(), raw_value_of_plaintext(plaintext)))
+        .collect();
     let env_keys = command_matches.get_many::<String>("keys");
     let mut hint = format!(".env file({env_file})");
     if let Some(keys) = env_keys {
@@ -145,9 +150,12 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
                 return None;
             }
             if is_properties {
-                return Some(format!("{prefix}{key}={}", properties_escape(&value)));
+                return Some(format!(
+                    "{prefix}{key}={}",
+                    properties_escape(&raw_value_of_plaintext(&value))
+                ));
             }
-            let new_value = dotenv_double_quote(&value);
+            let new_value = dotenv_value_text(&value);
             // keep the trailing inline comment that `encrypt` preserved, which may sit on the
             // last line of a wrapped ciphertext (review §2.7)
             let mut entry_value = value_text.to_string();
@@ -243,6 +251,40 @@ pub fn read_env_items(
     parse_env_content(&content, env_file_name(env_file).ends_with(".properties"))
 }
 
+/// The entries of `env_file` as they are encrypted: `encrypted:` values are kept as they are, a
+/// plain value is its plaintext to encrypt, see [`dotenvx_rs::raw_env::plaintext_to_encrypt`]:
+/// a value with `$VAR` references is a template (review §2.2).
+pub fn read_env_plaintexts(
+    env_file: &str,
+) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
+    let content = read_env_content(env_file)?;
+    parse_env_plaintexts(&content, env_file_name(env_file).ends_with(".properties"))
+}
+
+/// [`read_env_plaintexts`] of the text of a single entry, `None` if it holds no assignment.
+pub fn parse_env_entry_plaintext(entry_text: &str, is_properties: bool) -> Option<String> {
+    parse_env_plaintexts(entry_text, is_properties)
+        .ok()?
+        .into_values()
+        .next()
+}
+
+fn parse_env_plaintexts(
+    content: &str,
+    is_properties: bool,
+) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
+    if is_properties {
+        return parse_env_content(content, is_properties);
+    }
+    let mut entries = HashMap::new();
+    for entry in dotenvx_rs::raw_env::from_read_iter(Cursor::new(content.as_bytes())).entries() {
+        let entry = entry?;
+        let plaintext = entry.plaintext_to_encrypt();
+        entries.insert(entry.key, plaintext);
+    }
+    Ok(entries)
+}
+
 /// Parse the text of a single entry (continuation lines included), `None` if it holds no assignment.
 pub fn parse_env_entry(entry_text: &str, is_properties: bool) -> Option<String> {
     parse_env_content(entry_text, is_properties)
@@ -266,6 +308,18 @@ fn decrypt_env_content_ordered(
     env_file: &str,
     content: &str,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    Ok(decrypt_env_plaintexts_ordered(env_file, content)?
+        .into_iter()
+        .map(|(key, plaintext)| (key, raw_value_of_plaintext(&plaintext)))
+        .collect())
+}
+
+/// Like [`decrypt_env_content_ordered`], but a decrypted value is its plaintext as encrypted:
+/// a template keeps its marker (review §2.2), see [`decrypt_env_item_plaintext`].
+fn decrypt_env_plaintexts_ordered(
+    env_file: &str,
+    content: &str,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     let is_properties = env_file_name(env_file).ends_with(".properties");
     let items = parse_env_content_ordered(content, is_properties)?;
     if !items.iter().any(|(_, v)| v.starts_with("encrypted:")) {
@@ -281,7 +335,7 @@ fn decrypt_env_content_ordered(
         .into_iter()
         .map(|(key, value)| {
             if value.starts_with("encrypted:") {
-                let plain = decrypt_env_item(&private_key, &value)
+                let plain = decrypt_env_item_plaintext(&private_key, &value)
                     .map_err(|e| format!("failed to decrypt {key}: {e}"))?;
                 Ok((key, plain))
             } else {

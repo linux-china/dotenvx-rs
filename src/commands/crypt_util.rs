@@ -88,7 +88,22 @@ pub fn encrypt_env_item(
     Ok(format!("encrypted:{base64_text}"))
 }
 
+/// Decrypt `encrypted_text` to the value as written in the file, `$VAR` references not expanded
+/// (what `get`, `diff` and `decrypt --stdout` show). The marker of a template is never part of it.
+///
+/// Use [`decrypt_env_item_plaintext`] to re-encrypt a value or to write it back to a file:
+/// it keeps a template a template (review §2.2).
 pub fn decrypt_env_item(
+    private_key: &str,
+    encrypted_text: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let plaintext = decrypt_env_item_plaintext(private_key, encrypted_text)?;
+    Ok(dotenvx_rs::raw_env::raw_value_of_plaintext(&plaintext))
+}
+
+/// Decrypt `encrypted_text` to its plaintext as encrypted: a template keeps its marker, see
+/// [`dotenvx_rs::raw_env::TEMPLATE_PREFIX`].
+pub fn decrypt_env_item_plaintext(
     private_key: &str,
     encrypted_text: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {

@@ -1,4 +1,4 @@
-use crate::commands::crypt_util::{decrypt_env_item, encrypt_env_item};
+use crate::commands::crypt_util::{decrypt_env_item_plaintext, encrypt_env_item};
 use crate::commands::model::{KeyPair, get_signature, sign_and_update_env_file_content};
 use crate::commands::{
     EcKeyPair, construct_env_file_header, dotenv_keys_files_for_env_file, get_env_file_arg,
@@ -360,7 +360,8 @@ fn rotate_content(
                 ));
             }
             let private_key = old_private_key.ok_or("private key not found, nothing changed")?;
-            let plain = decrypt_env_item(private_key, value.token)
+            // a template stays a template (review §2.2)
+            let plain = decrypt_env_item_plaintext(private_key, value.token)
                 .map_err(|e| format!("failed to decrypt '{key}': {e}, nothing changed"))?;
             reencrypted += 1;
             Some(encrypt_env_item(new_public_key, &plain).map_err(|e| e.to_string())?)
@@ -475,6 +476,7 @@ fn parse_value(value_text: &str) -> Value<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::crypt_util::decrypt_env_item;
 
     fn raw_of(content: &str) -> HashSet<(String, String)> {
         dotenvx_rs::raw_env::from_read_iter(content.as_bytes())

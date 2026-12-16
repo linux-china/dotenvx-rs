@@ -1596,6 +1596,17 @@ pub fn shell_single_quote(value: &str) -> String {
 /// Quote a value as a double-quoted `.env` value that dotenvy parses back to `value` unchanged.
 ///
 /// Escapes `\`, `"`, `$` (to prevent variable substitution) and newlines.
+/// The value text of a `.env` entry for a decrypted `plaintext`: a template (see
+/// [`dotenvx_rs::raw_env::TEMPLATE_PREFIX`]) is written back as it was written before it was
+/// encrypted, its `$VAR` references still references (review §2.2); a literal is double quoted
+/// with its `$` escaped, see [`dotenv_double_quote`].
+pub fn dotenv_value_text(plaintext: &str) -> String {
+    match dotenvx_rs::raw_env::template_source(plaintext) {
+        Some(source) => source.to_owned(),
+        None => dotenv_double_quote(plaintext),
+    }
+}
+
 pub fn dotenv_double_quote(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 2);
     escaped.push('"');
