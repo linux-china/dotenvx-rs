@@ -10,10 +10,7 @@ documentation = "https://github.com/linux-china/dotenvx-rs"
 readme = "README.md"
 repository = "https://github.com/linux-china/dotenvx-rs"
 license = "MIT"
-# Publish only what the crate needs: keep the repository's test-only `.env.keys`, the `.env`
-# files encrypted with it, the tests and the 2.3 MB architecture image out of the package.
-include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/CHANGELOG.md"]
-
+exclude = [".env.keys", ".env", ".env.example"]
 
 [[bin]]
 name = "dotenvx"
