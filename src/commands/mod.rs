@@ -85,6 +85,12 @@ pub fn home_dir_or_exit() -> PathBuf {
         .unwrap_or_else(|| exit_with_error("the home directory is unknown, set the HOME variable"))
 }
 
+/// A key whose name contains `_plain` (case-insensitive) is always kept in plaintext by
+/// `encrypt` and `set`, e.g. `HOST_PLAIN` or `db_plain` (review §3.4).
+pub fn is_plain_key(key_name: &str) -> bool {
+    key_name.to_lowercase().contains("_plain")
+}
+
 pub fn is_sensitive_key(key_name: &str) -> bool {
     let encrypted_patterns = [
         "password",
@@ -2625,6 +2631,17 @@ mod tests {
         }
         for key in ["HOST", "PORT", "APP_NAME", "LOG_LEVEL", ""] {
             assert!(!is_sensitive_key(key), "{key} should not be sensitive");
+        }
+    }
+
+    /// review §3.4: the `_plain` rule is case-insensitive, for `encrypt` and `set` alike.
+    #[test]
+    fn test_is_plain_key() {
+        for key in ["HOST_PLAIN", "db_plain", "Url_Plain_Text"] {
+            assert!(is_plain_key(key), "{key} should be plain");
+        }
+        for key in ["PLAIN", "plain", "HOST", "PLAINTEXT_KEY", ""] {
+            assert!(!is_plain_key(key), "{key} should not be plain");
         }
     }
 

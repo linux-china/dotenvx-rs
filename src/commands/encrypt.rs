@@ -3,7 +3,7 @@ use crate::commands::model::sign_and_update_env_file_content;
 use crate::commands::{
     KeyPatterns, compile_key_patterns, construct_env_file_header, content_has_public_key_for_file,
     entry_line_count, get_env_file_arg, get_or_create_public_key_for_file,
-    get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text,
+    get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text, is_plain_key,
     is_public_key_name, is_sensitive_key, line_ending_of, split_assignment, split_lines,
     unquote_properties_value, update_env_file, with_line_ending, write_public_key_to_file,
 };
@@ -305,8 +305,9 @@ pub fn encrypt_env_entries(
     } else {
         for entry in dotenvx_rs::raw_env::from_path_iter(env_file)?.entries() {
             let entry = entry?;
-            // encrypt the value if it is not already encrypted or key contains _PLAIN
-            if !entry.key.contains("_PLAIN") && !entry.value.starts_with("encrypted:") {
+            // encrypt the value unless it is already encrypted or the key contains `_plain`
+            // (case-insensitive, the same rule as `set`, review §3.4)
+            if !is_plain_key(&entry.key) && !entry.value.starts_with("encrypted:") {
                 // a value with `$VAR` references is encrypted as a template, so that it is still
                 // expanded when loaded (review §2.2)
                 let encrypted_text = encrypt_env_item(public_key, &entry.plaintext_to_encrypt())?;
@@ -333,7 +334,7 @@ mod tests {
         let env_file = dir.path().join(".env");
         fs::write(
             &env_file,
-            format!("API_TOKEN=s3cr3t\nAPP_NAME=demo\nHOST_PLAIN=localhost\nOLD=\"{already}\"\n"),
+            format!("API_TOKEN=s3cr3t\nAPP_NAME=demo\nHOST_PLAIN=localhost\ndb_plain=x\nOLD=\"{already}\"\n"),
         )
         .unwrap();
         let entries: HashMap<_, _> = encrypt_env_entries(env_file.to_str().unwrap(), &pk)
@@ -347,6 +348,8 @@ mod tests {
             assert_eq!(decrypt_env_item(&sk, encrypted).unwrap(), plain);
         }
         assert_eq!(entries["HOST_PLAIN"], "localhost");
+        // the `_plain` rule is case-insensitive, like `set` (review §3.4)
+        assert_eq!(entries["db_plain"], "x");
         // already encrypted values are kept as they are
         assert_eq!(entries["OLD"], already);
     }

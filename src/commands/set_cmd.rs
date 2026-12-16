@@ -2,9 +2,9 @@ use crate::commands::crypt_util::encrypt_env_item;
 use crate::commands::framework::detect_framework;
 use crate::commands::{
     adjust_env_key, create_env_file, dotenv_double_quote, get_env_file_arg,
-    get_or_create_public_key_for_file, get_public_key_for_file, is_sensitive_key, is_valid_env_key,
-    line_ending_of, properties_escape, replace_key_entries, resign_env_file_if_signed,
-    shell_single_quote, update_env_file,
+    get_or_create_public_key_for_file, get_public_key_for_file, is_plain_key, is_sensitive_key,
+    is_valid_env_key, line_ending_of, properties_escape, replace_key_entries,
+    resign_env_file_if_signed, shell_single_quote, update_env_file,
 };
 use arboard::Clipboard;
 use clap::ArgMatches;
@@ -115,8 +115,8 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
             encrypt_mode = env_file_content.contains("encrypted:");
         }
     }
-    // check if _plain is present in the key name
-    if key.to_lowercase().contains("_plain") {
+    // a key containing `_plain` (case-insensitive) stays in plaintext, like in `encrypt`
+    if is_plain_key(&key) {
         encrypt_mode = false;
     }
     // if encrypt or plain arg is provided, we override the encrypt_mode
