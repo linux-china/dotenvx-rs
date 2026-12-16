@@ -400,6 +400,27 @@ fn set_reads_value_from_stdin() {
     );
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn set_clipboard_reports_unavailable_clipboard() {
+    // review §3.19: without a display server `Clipboard::new()` fails; `set --clipboard`
+    // must say so instead of falling through to "Value cannot be empty"
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    let before = sb.read(".env");
+    let output = sb
+        .command(["set", "--clipboard", "API_TOKEN"])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(err.contains("clipboard"), "stderr: {err}");
+    assert!(!err.contains("Value cannot be empty"), "stderr: {err}");
+    assert_eq!(sb.read(".env"), before);
+}
+
 #[test]
 fn set_stdout_prints_export_line_without_touching_file() {
     let sb = Sandbox::new();
@@ -443,6 +464,66 @@ fn get_all_entries_in_json_shell_and_csv_formats() {
     let csv = sb.ok(&["get", "--format", "csv"]);
     assert!(csv.starts_with("key,value\r\n"), "{csv}");
     assert!(csv.contains("API_TOKEN,s3cr3t\r\n"), "{csv}");
+}
+
+#[test]
+fn get_and_decrypt_print_entries_in_file_order() {
+    // review §3.17: every format prints the entries in file order, not in HashMap order;
+    // a duplicated key keeps its first position and its last value
+    let sb = Sandbox::new();
+    let keys = [
+        "ZULU", "ALPHA", "MIKE", "BRAVO", "YANKEE", "CHARLIE", "XRAY", "DELTA",
+    ];
+    let mut content: String = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| format!("{key}=v{i}\n"))
+        .collect();
+    content.push_str("MIKE=last\n");
+    sb.write(".env", &content);
+    let values: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            if *key == "MIKE" {
+                "last".to_string()
+            } else {
+                format!("v{i}")
+            }
+        })
+        .collect();
+    let in_order = |output: &str, needles: Vec<String>| {
+        let positions: Vec<usize> = needles
+            .iter()
+            .map(|n| {
+                output
+                    .find(n.as_str())
+                    .unwrap_or_else(|| panic!("{n} missing: {output}"))
+            })
+            .collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{output}");
+    };
+    for _ in 0..3 {
+        let raw = sb.ok(&["get", "--format", "raw"]);
+        assert_eq!(raw.lines().collect::<Vec<_>>(), values, "{raw}");
+        let raw = sb.ok(&["decrypt", "--stdout", "--format", "raw"]);
+        assert_eq!(raw.lines().collect::<Vec<_>>(), values, "{raw}");
+        let quoted = || keys.iter().map(|k| format!("\"{k}\"")).collect();
+        in_order(&sb.ok(&["get", "--format", "json"]), quoted());
+        in_order(&sb.ok(&["decrypt", "--dump"]), quoted());
+        let lines = |prefix: &str, sep: &str| {
+            keys.iter()
+                .zip(&values)
+                .map(|(k, v)| format!("{prefix}{k}{sep}{v}"))
+                .collect()
+        };
+        in_order(&sb.ok(&["get", "--format", "csv"]), lines("\n", ","));
+        in_order(
+            &sb.ok(&["get", "--format", "shell"]),
+            lines("export ", "='"),
+        );
+        in_order(&sb.ok(&["get", "--format", "text"]), lines("", "=\""));
+    }
 }
 
 #[test]
@@ -493,6 +574,27 @@ fn get_totp_url_adds_one_time_password() {
     let password = &json["GITHUB_TOTP_PASSWORD"];
     assert_eq!(password.len(), 6, "{password}");
     assert!(password.chars().all(|c| c.is_ascii_digit()));
+}
+
+#[test]
+fn get_invalid_totp_url_is_an_error() {
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    // the secret is not valid base32
+    sb.ok(&[
+        "set",
+        "--encrypt",
+        "BAD_TOTP",
+        "otpauth://totp/Dotenvx:demo?secret=!!!&issuer=Dotenvx",
+    ]);
+    let output = sb.run(&["get", "BAD_TOTP", "--format", "json"]);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("invalid TOTP URL"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]
@@ -2511,6 +2613,45 @@ fn set_keeps_crlf_line_endings() {
     sb.ok(&["set", "-f", ".env.nl", "--plain", "X", "2"]);
     let content = sb.read(".env.nl");
     assert_eq!(content, format!("{nl}X=\"2\"\n"));
+}
+
+#[test]
+fn set_and_sync_append_new_keys_with_crlf() {
+    // review §3.7: lines added to a CRLF file used to end with `\n`, mixing line endings
+    let only_crlf = |content: &str| {
+        content.matches('\n').count() == content.matches("\r\n").count()
+            && content.ends_with("\r\n")
+    };
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    let header = sb.read(".env").replace('\n', "\r\n");
+    for (file, body) in [(".env", "A=1\r\n"), (".env.nl", "A=1")] {
+        sb.write(file, &format!("{header}{body}"));
+        sb.ok(&["set", "-f", file, "--plain", "NEW_KEY", "v"]);
+        let content = sb.read(file);
+        assert!(only_crlf(&content), "{file}: {content:?}");
+        assert!(
+            content.ends_with("A=1\r\nNEW_KEY=\"v\"\r\n"),
+            "{file}: {content:?}"
+        );
+    }
+
+    sb.ok(&["set", "--plain", "SYNC_ONE", "1"]);
+    sb.ok(&["set", "--plain", "SYNC_TWO", "2"]);
+    for body in ["A=1\r\n", "A=1"] {
+        sb.ok(&["init", "-f", ".env.test"]);
+        let target_header = sb.read(".env.test").replace('\n', "\r\n");
+        sb.write(".env.test", &format!("{target_header}{body}"));
+        sb.ok(&["sync", ".env", ".env.test"]);
+        let content = sb.read(".env.test");
+        assert!(only_crlf(&content), "{content:?}");
+        assert!(content.contains("A=1\r\nNEW_KEY="), "{content:?}");
+        assert!(
+            content.contains("SYNC_ONE=\"1\"\r\nSYNC_TWO=\"2\"\r\n"),
+            "{content:?}"
+        );
+        std::fs::remove_file(sb.path(".env.test")).unwrap();
+    }
 }
 
 #[test]

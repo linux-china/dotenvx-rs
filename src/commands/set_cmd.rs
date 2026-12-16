@@ -3,8 +3,8 @@ use crate::commands::framework::detect_framework;
 use crate::commands::{
     adjust_env_key, create_env_file, dotenv_double_quote, get_env_file_arg,
     get_or_create_public_key_for_file, get_public_key_for_file, is_sensitive_key, is_valid_env_key,
-    properties_escape, replace_key_entries, resign_env_file_if_signed, shell_single_quote,
-    update_env_file,
+    line_ending_of, properties_escape, replace_key_entries, resign_env_file_if_signed,
+    shell_single_quote, update_env_file,
 };
 use arboard::Clipboard;
 use clap::ArgMatches;
@@ -36,16 +36,27 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
                 std::process::exit(1);
             }
         } else if command_matches.get_flag("clipboard") {
-            if let Ok(mut clipboard) = Clipboard::new() {
-                if let Ok(clipboard_text) = clipboard.get_text() {
-                    input_value = clipboard_text.trim().to_string();
-                    if let Err(e) = clipboard.clear() {
-                        eprintln!("Warning: failed to clear clipboard: {e}");
-                    }
-                } else {
-                    eprintln!("Failed to read from clipboard.");
+            let mut clipboard = match Clipboard::new() {
+                Ok(clipboard) => clipboard,
+                Err(e) => {
+                    eprintln!("Error: failed to access the clipboard: {e}");
                     std::process::exit(1);
                 }
+            };
+            let clipboard_text = match clipboard.get_text() {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("Error: failed to read text from the clipboard: {e}");
+                    std::process::exit(1);
+                }
+            };
+            input_value = clipboard_text.trim().to_string();
+            if input_value.is_empty() {
+                eprintln!("Error: the clipboard is empty, nothing to set.");
+                std::process::exit(1);
+            }
+            if let Err(e) = clipboard.clear() {
+                eprintln!("Warning: failed to clear clipboard: {e}");
             }
         }
         value = input_value;
@@ -178,10 +189,11 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
         resign_env_file_if_signed(&env_file, &env_file_content);
         println!("Updated {key} in {env_file}");
     } else {
-        // Add new key
+        // Add new key, with the file's own line ending so CRLF files stay CRLF (review §3.7);
+        // `update_env_file` ends the file with the same line ending
         let mut new_content = env_file_content.clone();
         if !new_content.is_empty() && !new_content.ends_with('\n') {
-            new_content.push('\n');
+            new_content.push_str(line_ending_of(&env_file_content));
         }
         new_content.push_str(&make_pair(false));
         update_env_file(&env_file, &public_key, &new_content);
