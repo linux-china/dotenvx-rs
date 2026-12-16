@@ -36,16 +36,27 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
                 std::process::exit(1);
             }
         } else if command_matches.get_flag("clipboard") {
-            if let Ok(mut clipboard) = Clipboard::new() {
-                if let Ok(clipboard_text) = clipboard.get_text() {
-                    input_value = clipboard_text.trim().to_string();
-                    if let Err(e) = clipboard.clear() {
-                        eprintln!("Warning: failed to clear clipboard: {e}");
-                    }
-                } else {
-                    eprintln!("Failed to read from clipboard.");
+            let mut clipboard = match Clipboard::new() {
+                Ok(clipboard) => clipboard,
+                Err(e) => {
+                    eprintln!("Error: failed to access the clipboard: {e}");
                     std::process::exit(1);
                 }
+            };
+            let clipboard_text = match clipboard.get_text() {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("Error: failed to read text from the clipboard: {e}");
+                    std::process::exit(1);
+                }
+            };
+            input_value = clipboard_text.trim().to_string();
+            if input_value.is_empty() {
+                eprintln!("Error: the clipboard is empty, nothing to set.");
+                std::process::exit(1);
+            }
+            if let Err(e) = clipboard.clear() {
+                eprintln!("Warning: failed to clear clipboard: {e}");
             }
         }
         value = input_value;

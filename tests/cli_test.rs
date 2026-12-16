@@ -400,6 +400,27 @@ fn set_reads_value_from_stdin() {
     );
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn set_clipboard_reports_unavailable_clipboard() {
+    // review §3.19: without a display server `Clipboard::new()` fails; `set --clipboard`
+    // must say so instead of falling through to "Value cannot be empty"
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    let before = sb.read(".env");
+    let output = sb
+        .command(["set", "--clipboard", "API_TOKEN"])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(err.contains("clipboard"), "stderr: {err}");
+    assert!(!err.contains("Value cannot be empty"), "stderr: {err}");
+    assert_eq!(sb.read(".env"), before);
+}
+
 #[test]
 fn set_stdout_prints_export_line_without_touching_file() {
     let sb = Sandbox::new();
