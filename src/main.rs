@@ -48,7 +48,19 @@ fn utf8_args(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
+/// Restore the default `SIGPIPE` action: Rust ignores it, so writing to a closed pipe
+/// (`dotenvx get | head -1`) made `println!` panic, and abort in release builds. With the
+/// default action the process ends quietly like other unix tools (review §1.4).
+fn reset_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: called first thing in `main`, before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    reset_sigpipe();
     let app = build_dotenvx_app();
     let mut raw_args: Vec<OsString> = env::args_os().collect();
     // get the command name

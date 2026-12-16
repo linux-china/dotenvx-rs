@@ -2633,3 +2633,47 @@ fn run_plain_file_mentioning_encrypted_needs_no_private_key() {
     ]);
     assert_eq!(out, "1|https://x/encrypted:foo");
 }
+
+/// review §1.4: `dotenvx get | head -1` must not panic (or abort in release builds) when the
+/// reader closes the pipe early; the process ends quietly by `SIGPIPE` like other unix tools.
+#[test]
+fn get_to_closed_pipe_does_not_panic() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+
+    const SIGPIPE: i32 = 13;
+    const SIGABRT: i32 = 6;
+    let sandbox = Sandbox::new();
+    // well over the 64 KiB pipe buffer, so dotenvx is still writing when the pipe closes
+    let content: String = (0..10000).map(|i| format!("KEY_{i}=value_{i}\n")).collect();
+    sandbox.write(".env", &content);
+    for args in [vec!["get"], vec!["get", "--format", "csv"]] {
+        let mut child = sandbox
+            .command(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to run dotenvx");
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "dotenvx {args:?} printed nothing");
+        drop(reader);
+        let output = child.wait_with_output().unwrap();
+        let err = stderr(&output);
+        assert!(
+            !err.contains("panicked"),
+            "dotenvx {args:?} panicked: {err}"
+        );
+        assert_ne!(
+            output.status.signal(),
+            Some(SIGABRT),
+            "dotenvx {args:?} aborted"
+        );
+        assert!(
+            output.status.success() || output.status.signal() == Some(SIGPIPE),
+            "dotenvx {args:?} ended with {:?}: {err}",
+            output.status
+        );
+    }
+}

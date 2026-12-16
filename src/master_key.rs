@@ -4,7 +4,19 @@ use std::process::Stdio;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Restore the default `SIGPIPE` action: Rust ignores it, so writing to a closed pipe
+/// (`dotenvx get | head -1`) made `println!` panic, and abort in release builds. With the
+/// default action the process ends quietly like other unix tools (review §1.4).
+fn reset_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: called first thing in `main`, before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    reset_sigpipe();
     // a non UTF-8 argument is reported and exits 1, `env::args()` would panic (review §2.1)
     let mut raw_args: Vec<String> = env::args_os()
         .skip(1)
