@@ -320,11 +320,9 @@ impl EnvFile {
     ) -> Result<Self, std::io::Error> {
         let mut content = String::new();
         reader.read_to_string(&mut content)?;
-        let profile = if name.starts_with(".env.") {
-            Some(name.replace(".env.", ""))
-        } else {
-            None
-        };
+        // same rule as everywhere else: `.env.keys`/`.env.example`/`.env.vault` have no profile,
+        // `application-{profile}.properties` has one (review §3.21)
+        let profile = get_profile_name_from_file(name);
         let metadata = extract_front_matter(&content);
         let entries = read_env_entries(name, &content).map_err(|e| {
             std::io::Error::new(
@@ -861,6 +859,27 @@ mod tests {
         assert_eq!(
             read(".env.test", single).get_public_key().as_deref(),
             Some("prod_key")
+        );
+    }
+
+    /// review §3.21: the profile follows `get_profile_name_from_file`
+    #[test]
+    fn test_env_file_profile_matches_profile_rule() {
+        let profile = |name: &str| {
+            super::EnvFile::from_read(name, None, "".as_bytes())
+                .unwrap()
+                .profile
+        };
+        assert_eq!(profile(".env"), None);
+        assert_eq!(profile(".env.prod").as_deref(), Some("prod"));
+        assert_eq!(profile(".env.keys"), None);
+        assert_eq!(profile(".env.example"), None);
+        assert_eq!(profile(".env.vault"), None);
+        assert_eq!(profile(".env.a.env.b").as_deref(), Some("a.env.b"));
+        assert_eq!(profile("application.properties"), None);
+        assert_eq!(
+            profile("application-test.properties").as_deref(),
+            Some("test")
         );
     }
 }
