@@ -401,10 +401,82 @@ fn decrypt_normal_text_file(text_file_path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::commands::crypt_util::{EcKeyPair, encrypt_env_item};
+    use std::fs;
+
+    /// A temporary dir with `name` (public key header + `body`) and a `.env.keys` holding `key_pair`.
+    fn env_dir_with_key(
+        name: &str,
+        body: &str,
+        key_pair: &EcKeyPair,
+    ) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        let header = if name.ends_with(".properties") {
+            format!("dotenv.public.key={}\n", key_pair.get_pk_hex())
+        } else {
+            format!("DOTENV_PUBLIC_KEY=\"{}\"\n", key_pair.get_pk_hex())
+        };
+        fs::write(&file, format!("{header}{body}")).unwrap();
+        fs::write(
+            dir.path().join(".env.keys"),
+            format!("DOTENV_PRIVATE_KEY={}\n", key_pair.get_sk_hex()),
+        )
+        .unwrap();
+        let path = file.to_str().unwrap().to_string();
+        (dir, path)
+    }
+
     #[test]
     fn test_decrypt_dotenv() {
-        let entries = super::decrypt_env_entries(".env").unwrap();
-        println!("{entries:?}");
+        // generated key pair in a temp dir: no dependency on the repository's .env (review §5.1)
+        let kp = EcKeyPair::generate();
+        let secret = encrypt_env_item(&kp.get_pk_hex(), "s3cr3t$HOME").unwrap();
+        let body = format!("API_TOKEN=\"{secret}\"\nPLAIN=hello\n");
+        let (_dir, env_file) = env_dir_with_key(".env", &body, &kp);
+        let entries = super::decrypt_env_entries(&env_file).unwrap();
+        assert_eq!(entries["API_TOKEN"], "s3cr3t$HOME");
+        assert_eq!(entries["PLAIN"], "hello");
+        assert_eq!(entries["DOTENV_PUBLIC_KEY"], kp.get_pk_hex());
+        // the raw items keep the encrypted value as it is
+        let items = super::read_env_items(&env_file).unwrap();
+        assert_eq!(items["API_TOKEN"], secret);
+    }
+
+    #[test]
+    fn test_decrypt_dotenv_properties() {
+        let kp = EcKeyPair::generate();
+        let secret = encrypt_env_item(&kp.get_pk_hex(), "pass1").unwrap();
+        let body = format!("db.password: {secret}\napp.name=demo\n");
+        let (_dir, env_file) = env_dir_with_key("application.properties", &body, &kp);
+        let entries = super::decrypt_env_entries(&env_file).unwrap();
+        assert_eq!(entries["db.password"], "pass1");
+        assert_eq!(entries["app.name"], "demo");
+    }
+
+    #[test]
+    fn test_decrypt_dotenv_fails_with_wrong_or_corrupted_value() {
+        let kp = EcKeyPair::generate();
+        let other = EcKeyPair::generate();
+        // encrypted with another public key: the private key can't decrypt it
+        let foreign = encrypt_env_item(&other.get_pk_hex(), "x").unwrap();
+        let (_dir, env_file) = env_dir_with_key(".env", &format!("A={foreign}\n"), &kp);
+        let err = super::decrypt_env_entries(&env_file).unwrap_err();
+        assert!(err.to_string().contains("failed to decrypt A"), "{err}");
+        // a corrupted value is an error too, not a panic
+        let (_dir, env_file) = env_dir_with_key(".env", "B=encrypted:not-base64!!\n", &kp);
+        assert!(super::decrypt_env_entries(&env_file).is_err());
+    }
+
+    #[test]
+    fn test_decrypt_dotenv_without_encrypted_values_needs_no_private_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        fs::write(&file, "A=1\nB=\"two words\"\n").unwrap();
+        let entries = super::decrypt_env_entries(file.to_str().unwrap()).unwrap();
+        assert_eq!(entries["A"], "1");
+        assert_eq!(entries["B"], "two words");
+        assert!(super::decrypt_env_entries(dir.path().join("none").to_str().unwrap()).is_err());
     }
 
     #[test]
@@ -422,7 +494,42 @@ mod tests {
 
     #[test]
     fn decrypt_text_file() {
-        // result depends on the keys available on the machine, only check it does not panic
-        let _ = super::decrypt_normal_text_file("tests/demo.xml");
+        let kp = EcKeyPair::generate();
+        let secret = encrypt_env_item(&kp.get_pk_hex(), "pass1").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".env.keys"),
+            format!("DOTENV_PRIVATE_KEY={}\n", kp.get_sk_hex()),
+        )
+        .unwrap();
+        let xml = dir.path().join("demo.xml");
+        fs::write(
+            &xml,
+            format!(
+                "<!-- dotenv.public.key={} -->\n<config><password>{secret}</password></config>\n",
+                kp.get_pk_hex()
+            ),
+        )
+        .unwrap();
+        super::decrypt_normal_text_file(xml.to_str().unwrap()).unwrap();
+
+        // a value encrypted with another key is reported as an error
+        let foreign = encrypt_env_item(&EcKeyPair::generate().get_pk_hex(), "x").unwrap();
+        fs::write(
+            &xml,
+            format!(
+                "<!-- dotenv.public.key={} -->\n<a>{foreign}</a>\n",
+                kp.get_pk_hex()
+            ),
+        )
+        .unwrap();
+        let err = super::decrypt_normal_text_file(xml.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("Failed to decrypt 1 value(s)"), "{err}");
+
+        // no public key in the file
+        fs::write(&xml, "<a>encrypted:abc</a>\n").unwrap();
+        assert!(super::decrypt_normal_text_file(xml.to_str().unwrap()).is_err());
+        // missing file
+        assert!(super::decrypt_normal_text_file("tests/no-such-file.xml").is_err());
     }
 }

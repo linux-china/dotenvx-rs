@@ -1818,3 +1818,388 @@ fn keypair_mismatch_does_not_print_private_key() {
         stderr(&output)
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Regression tests for the fixes of review.md that were only verified by hand.
+// ---------------------------------------------------------------------------------------------
+
+/// Names of the `DOTENV_PRIVATE_KEY*` entries of a `.env.keys` content.
+fn private_key_names(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k.trim().to_string()))
+        .filter(|k| k.starts_with("DOTENV_PRIVATE_KEY"))
+        .collect()
+}
+
+#[test]
+fn dollar_values_survive_encrypt_decrypt_and_run() {
+    // review §1.1: values are encrypted as written, `$` is never expanded
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    sb.write(
+        ".env",
+        &format!(
+            "{}A_PASSWORD=pa$$word\nB_PASSWORD=\"pa$word\"\nC_TOKEN=$HOME/bin\nD_SECRET='single ${{X}}'\n",
+            sb.read(".env")
+        ),
+    );
+    sb.ok(&["encrypt"]);
+    let encrypted = sb.read(".env");
+    for key in ["A_PASSWORD", "B_PASSWORD", "C_TOKEN", "D_SECRET"] {
+        let raw = raw_value(&encrypted, key).unwrap();
+        assert!(raw.starts_with("encrypted:"), "{key}: {encrypted}");
+    }
+    let json = parse_json(&sb.ok(&["decrypt", "--stdout", "--format", "json"]));
+    assert_eq!(json["A_PASSWORD"], "pa$$word");
+    assert_eq!(json["B_PASSWORD"], "pa$word");
+    assert_eq!(json["C_TOKEN"], "$HOME/bin");
+    assert_eq!(json["D_SECRET"], "single ${X}");
+
+    // `run` injects the decrypted values verbatim
+    let out = sb.ok(&[
+        "run",
+        "--",
+        "sh",
+        "-c",
+        r#"printf '%s|%s|%s' "$A_PASSWORD" "$B_PASSWORD" "$C_TOKEN""#,
+    ]);
+    assert_eq!(out, "pa$$word|pa$word|$HOME/bin");
+
+    // decrypt in place, then encrypt again: still the same values
+    sb.ok(&["decrypt"]);
+    sb.ok(&["encrypt"]);
+    let json = parse_json(&sb.ok(&["decrypt", "--stdout", "--format", "json"]));
+    assert_eq!(json["A_PASSWORD"], "pa$$word");
+    assert_eq!(json["C_TOKEN"], "$HOME/bin");
+}
+
+#[test]
+fn profile_with_dash_keeps_env_keys_readable() {
+    // review §1.2: `.env.dev-us` used to write `DOTENV_PRIVATE_KEY_DEV-US`, which broke every key after it
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(".env.dev-us", "API_TOKEN=us-token\n");
+    sb.ok(&["encrypt", "-f", ".env.dev-us"]);
+    sb.write(".env", "API_TOKEN=default-token\n");
+    sb.ok(&["encrypt"]);
+    assert_eq!(
+        private_key_names(&sb.read(".env.keys")),
+        ["DOTENV_PRIVATE_KEY_DEV_US", "DOTENV_PRIVATE_KEY"]
+    );
+    assert!(sb.read(".env.dev-us").contains("DOTENV_PUBLIC_KEY_DEV_US="));
+    assert_eq!(
+        sb.ok(&["get", "-f", ".env.dev-us", "API_TOKEN"]).trim(),
+        r#"API_TOKEN="us-token""#
+    );
+    assert_eq!(
+        sb.ok(&["get", "API_TOKEN"]).trim(),
+        r#"API_TOKEN="default-token""#
+    );
+    assert_eq!(
+        sb.ok(&["-p", "dev-us", "get", "API_TOKEN"]).trim(),
+        r#"API_TOKEN="us-token""#
+    );
+}
+
+#[test]
+fn private_key_write_is_rolled_back_when_it_cannot_be_read_back() {
+    // review §1.2: an unterminated quote swallows the appended key, so .env.keys is restored
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "BROKEN=\"abc\n");
+    sb.write(".env", "API_TOKEN=abc\n");
+    let output = sb.run(&["encrypt"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stderr(&output).contains("restored"), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("panicked"), "{}", stderr(&output));
+    assert_eq!(sb.read(".env.keys"), "BROKEN=\"abc\n");
+    assert_eq!(sb.read(".env"), "API_TOKEN=abc\n");
+}
+
+#[test]
+fn init_and_sync_write_private_key_next_to_env_file() {
+    // review §3.3: the private key goes to the .env.keys of the env file's directory, not the cwd
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write("sub/.env.keys", "");
+    sb.write("b/.env.keys", "");
+    sb.ok(&["init", "-f", "sub/.env"]);
+    assert_eq!(
+        sb.read(".env.keys"),
+        "",
+        "cwd .env.keys must stay untouched"
+    );
+    assert_eq!(
+        private_key_names(&sb.read("sub/.env.keys")),
+        ["DOTENV_PRIVATE_KEY"]
+    );
+    // a second init in the cwd gets its own key pair, no conflict with sub/
+    sb.ok(&["init"]);
+    assert_eq!(
+        private_key_names(&sb.read(".env.keys")),
+        ["DOTENV_PRIVATE_KEY"]
+    );
+    assert_ne!(
+        raw_value(&sb.read(".env"), "DOTENV_PUBLIC_KEY"),
+        raw_value(&sb.read("sub/.env"), "DOTENV_PUBLIC_KEY")
+    );
+    // init again on sub/.env: refused, the message names the real file
+    let output = sb.run(&["init", "-f", "sub/.env"]);
+    let all = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(all.contains("sub/.env"), "{all}");
+
+    sb.ok(&["set", "-f", "sub/.env", "API_TOKEN", "sub-secret"]);
+    assert_eq!(
+        sb.ok(&["get", "-f", "sub/.env", "API_TOKEN"]).trim(),
+        r#"API_TOKEN="sub-secret""#
+    );
+
+    sb.ok(&["sync", "sub/.env", "b/.env.prod"]);
+    assert_eq!(
+        private_key_names(&sb.read("b/.env.keys")),
+        ["DOTENV_PRIVATE_KEY_PROD"]
+    );
+    assert_eq!(
+        private_key_names(&sb.read(".env.keys")),
+        ["DOTENV_PRIVATE_KEY"]
+    );
+    assert_eq!(
+        sb.ok(&["get", "-f", "b/.env.prod", "API_TOKEN"]).trim(),
+        r#"API_TOKEN="sub-secret""#
+    );
+}
+
+#[test]
+fn init_without_local_env_keys_in_target_dir_uses_global_store() {
+    // review §3.3: no .env.keys next to the target: the global store, never a new sub/.env.keys
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.ok(&["init", "-f", "c/.env"]);
+    assert!(!sb.path("c/.env.keys").exists());
+    assert_eq!(sb.read(".env.keys"), "");
+    let store = fs::read_to_string(sb.dotenvx_dir().join(".env.keys.json")).unwrap();
+    let public_key = raw_value(&sb.read("c/.env"), "DOTENV_PUBLIC_KEY").unwrap();
+    assert!(store.contains(&public_key), "{store}");
+    sb.ok(&["set", "-f", "c/.env", "API_TOKEN", "c-secret"]);
+    assert_eq!(
+        sb.ok(&["get", "-f", "c/.env", "API_TOKEN"]).trim(),
+        r#"API_TOKEN="c-secret""#
+    );
+}
+
+#[test]
+fn properties_file_names_without_application_prefix_have_no_profile() {
+    // review §3.5: `my-app.properties` has no profile, `application-dev-us.properties` has `dev-us`
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write("my-app.properties", "db.password=one\n");
+    sb.ok(&["encrypt", "-f", "my-app.properties"]);
+    assert_eq!(
+        private_key_names(&sb.read(".env.keys")),
+        ["DOTENV_PRIVATE_KEY"]
+    );
+    assert!(sb.read("my-app.properties").contains("dotenv.public.key="));
+
+    sb.write("application-dev-us.properties", "db.password=two\n");
+    sb.ok(&["encrypt", "-f", "application-dev-us.properties"]);
+    assert_eq!(
+        private_key_names(&sb.read(".env.keys")),
+        ["DOTENV_PRIVATE_KEY", "DOTENV_PRIVATE_KEY_DEV_US"]
+    );
+    // `DOTENV_PUBLIC_KEY_DEV_US` spelled the properties way
+    let content = sb.read("application-dev-us.properties");
+    assert!(content.contains("dotenv.public.key.dev.us="), "{content}");
+    let out = sb.ok(&["get", "-f", "application-dev-us.properties", "db.password"]);
+    assert!(out.contains("two"), "{out}");
+    let out = sb.ok(&["get", "-f", "my-app.properties", "db.password"]);
+    assert!(out.contains("one"), "{out}");
+}
+
+#[test]
+fn encrypt_sign_unchanged_file_adds_public_key_header() {
+    // review §3.10: nothing to encrypt and no public key yet: `--sign` must add the header first
+    let sb = Sandbox::new();
+    sb.write("application.properties", "app.name: demo\n");
+    let out = sb.ok(&[
+        "encrypt",
+        "-f",
+        "application.properties",
+        "--stdout",
+        "--sign",
+    ]);
+    assert!(out.contains("dotenv.public.key"), "{out}");
+    assert!(out.contains("# sign: "), "{out}");
+    assert_eq!(sb.read("application.properties"), "app.name: demo\n");
+
+    sb.ok(&["encrypt", "-f", "application.properties", "--sign"]);
+    let content = sb.read("application.properties");
+    assert!(content.contains("dotenv.public.key"), "{content}");
+    assert!(content.contains("# sign: "), "{content}");
+    assert!(content.ends_with('\n'), "{content:?}");
+    assert!(content.contains("app.name: demo"), "{content}");
+    assert!(
+        sb.ok(&["verify", "-f", "application.properties"])
+            .contains("is valid")
+    );
+    let out = sb.ok(&["decrypt", "-f", "application.properties", "--verify"]);
+    assert!(out.contains("signature is valid"), "{out}");
+
+    // the same for a dotenv file with plain values only
+    sb.write(".env", "PORT=8080\n");
+    sb.ok(&["encrypt", "--sign"]);
+    assert!(raw_value(&sb.read(".env"), "DOTENV_PUBLIC_KEY").is_some());
+    assert!(sb.ok(&["verify"]).contains("is valid"));
+}
+
+#[test]
+fn decrypt_verify_parses_properties_files() {
+    // review §3.11: `key: value` lines of .properties used to be ignored by decrypt --verify
+    let sb = Sandbox::new();
+    sb.write(
+        "application.properties",
+        "app.name: demo\nserver.port = 8080\ndb.password=secret\n",
+    );
+    sb.ok(&["encrypt", "-f", "application.properties", "--sign"]);
+    let out = sb.ok(&["decrypt", "-f", "application.properties", "--verify"]);
+    assert!(out.contains("signature is valid"), "{out}");
+    let json = parse_json(&sb.ok(&[
+        "decrypt",
+        "-f",
+        "application.properties",
+        "--stdout",
+        "--format",
+        "json",
+    ]));
+    assert_eq!(json["app.name"], "demo");
+    assert_eq!(json["server.port"], "8080");
+    assert_eq!(json["db.password"], "secret");
+}
+
+#[test]
+fn ls_reports_signature_and_skips_unparsable_files() {
+    // review §3.11: parse errors are no longer swallowed by ls
+    let sb = Sandbox::new();
+    sb.ok(&["set", "API_TOKEN", "abc"]);
+    sb.ok(&["encrypt", "--sign"]);
+    sb.write(".env.broken", "A=\"unterminated\n");
+    let output = sb.run(&["ls"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    let row = out
+        .lines()
+        .find(|line| line.contains("| .env "))
+        .unwrap_or_else(|| panic!("{out}"));
+    let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+    // | Path | UUID | Entries | Public Key | Signed | Verified |
+    assert_eq!(cells[3], "1", "{row}");
+    assert_eq!(cells[5], "Yes", "{row}");
+    assert_eq!(cells[6], "Yes", "{row}");
+    assert!(!out.contains(".env.broken"), "{out}");
+    assert!(
+        stderr(&output).contains(".env.broken"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn set_keeps_crlf_line_endings() {
+    // review §3.7: `set` used to turn CRLF into LF and drop the trailing newline
+    let sb = Sandbox::new();
+    sb.write(".env", "A=1\r\nB=2\r\nC=3\r\n");
+    sb.ok(&["set", "--plain", "B", "two"]);
+    let content = sb.read(".env");
+    assert!(content.contains("A=1\r\n"), "{content:?}");
+    assert!(content.contains("C=3\r\n"), "{content:?}");
+    assert!(
+        content.contains("B=\"two\"\r\n") || content.contains("B=two\r\n"),
+        "{content:?}"
+    );
+    assert!(!content.contains("B=2"), "{content:?}");
+
+    // no trailing newline on the last entry: it is replaced in place, not joined with the next
+    // line. `update_env_file` then ends the file with a single `\n`.
+    sb.ok(&["init", "-f", ".env.nl"]);
+    let nl = sb.read(".env.nl");
+    sb.write(".env.nl", &format!("{nl}X=1"));
+    sb.ok(&["set", "-f", ".env.nl", "--plain", "X", "2"]);
+    let content = sb.read(".env.nl");
+    assert_eq!(content, format!("{nl}X=\"2\"\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Known bugs of review.md that are not fixed yet: remove the `#[ignore]` once they are.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "known bug: review §2.1, an inferred profile (NODE_ENV) is treated as an explicit -p"]
+fn run_falls_back_to_env_when_inferred_profile_file_is_missing() {
+    let sb = Sandbox::new();
+    sb.ok(&["set", "API_TOKEN", "default-token"]);
+    let output = sb
+        .command(["run", "--", "sh", "-c", "printf %s \"$API_TOKEN\""])
+        .env("NODE_ENV", "production")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "default-token");
+
+    // `set` must not create .env.development just because NODE_ENV is set
+    let output = sb
+        .command(["set", "--plain", "FOO", "bar"])
+        .env("NODE_ENV", "development")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sb.path(".env.development").exists());
+    assert!(sb.read(".env").contains("FOO="));
+}
+
+#[test]
+#[ignore = "known bug: review §2.3, run parses an auto-selected .properties file with dotenvy"]
+fn run_in_spring_project_without_env_file() {
+    let sb = Sandbox::new();
+    sb.write("application.properties", "server.port: 8080\n");
+    let output = sb.run(&["run", "--", "true"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+#[ignore = "known bug: review §3.2, rotate rewrites the env file with mode 0600"]
+fn rotate_keeps_env_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.ok(&["set", "API_TOKEN", "abc"]);
+    fs::set_permissions(sb.path(".env"), fs::Permissions::from_mode(0o644)).unwrap();
+    sb.ok(&["rotate"]);
+    let mode = fs::metadata(sb.path(".env")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    assert_eq!(sb.ok(&["get", "API_TOKEN"]).trim(), r#"API_TOKEN="abc""#);
+}
+
+#[test]
+#[ignore = "known bug: review §3.6, rotate aborts on duplicated keys of a .properties file"]
+fn rotate_properties_with_duplicated_keys() {
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(
+        "application.properties",
+        "db.password=one\ndb.password=two\n",
+    );
+    sb.ok(&["encrypt", "-f", "application.properties"]);
+    sb.ok(&["rotate", "-f", "application.properties"]);
+    let out = sb.ok(&["decrypt", "-f", "application.properties", "--stdout"]);
+    assert!(out.contains("db.password=one"), "{out}");
+    assert!(out.contains("db.password=two"), "{out}");
+}
+
+#[test]
+#[ignore = "known bug: review §4, get treats an empty value as missing and json prints missing keys"]
+fn get_empty_value_and_missing_key_in_json() {
+    let sb = Sandbox::new();
+    sb.write(".env", "EMPTY=\n");
+    assert_eq!(sb.ok(&["get", "EMPTY"]).trim(), r#"EMPTY="""#);
+    let output = sb.run(&["get", "NOPE", "--format", "json"]);
+    assert_ne!(output.status.code(), Some(0), "{}", stdout(&output));
+}
