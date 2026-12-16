@@ -9,16 +9,7 @@ use std::path::{Path, PathBuf};
 /// load/decrypt .env file recursively from current directory to root directory
 /// if profile name detected in environment, such as `NODE_ENV`, `RUN_ENV`, `APP_ENV` is set in env, it will load .env.{profile} file
 pub fn dotenv() -> dotenvy::Result<()> {
-    // load profile env
-    let profile_name = get_profile_name_from_env();
-    let env_file = if let Some(name) = &profile_name {
-        format!(".env.{name}")
-    } else {
-        ".env".to_owned()
-    };
-    let env_file_path =
-        find_env_file_path(&env::current_dir().map_err(dotenvy::Error::Io)?, &env_file);
-    if let Some(path) = env_file_path {
+    if let Some(path) = find_dotenv_file()? {
         return from_path_with_dotenvx(&path, true);
     }
     Ok(())
@@ -26,17 +17,8 @@ pub fn dotenv() -> dotenvy::Result<()> {
 
 /// load/decrypt .env file recursively from current directory to root directory as a HashMap
 pub fn dotenv_entries() -> dotenvy::Result<HashMap<String, String>> {
-    // load profile env
-    let profile_name = get_profile_name_from_env();
-    let env_file = if let Some(name) = &profile_name {
-        format!(".env.{name}")
-    } else {
-        ".env".to_owned()
-    };
     let mut entries = HashMap::new();
-    let env_file_path =
-        find_env_file_path(&env::current_dir().map_err(dotenvy::Error::Io)?, &env_file);
-    if let Some(path) = env_file_path {
+    if let Some(path) = find_dotenv_file()? {
         // propagate the read/decrypt error: an empty map means "no variables", not "failed" (review #9)
         entries.extend(from_path_iter(path)?);
     }
@@ -48,16 +30,36 @@ pub fn dotenv_override() -> dotenvy::Result<()> {
     dotenv()
 }
 
-pub fn dotenv_iter<P: AsRef<Path>>() -> dotenvy::Result<Vec<(String, String)>> {
-    let public_key = get_public_key(".env");
-    let private_key = private_key_for_file(&public_key, &None, Path::new(".env"));
-    let mut items: Vec<(String, String)> = vec![];
-    for x in dotenvy::dotenv_iter()? {
-        let (key, value) = x?;
-        let plain_value = check_and_decrypt(&private_key, &public_key, value)?;
-        items.push((key, plain_value));
+/// find .env (or .env.{profile}) from current directory to root directory, like [`dotenv`],
+/// and return its decrypted entries without touching the process environment.
+///
+/// The keys are looked up for the file that is read, so the public key, the profile and the
+/// private key all belong to the same file (review §3.1).
+/// Unlike [`dotenv_entries`], and like `dotenvy::dotenv_iter`, a missing file is an
+/// `Io(NotFound)` error.
+pub fn dotenv_iter() -> dotenvy::Result<Vec<(String, String)>> {
+    match find_dotenv_file()? {
+        Some(path) => from_path_iter(path),
+        None => Err(dotenvy::Error::Io(io::Error::from(ErrorKind::NotFound))),
     }
-    Ok(items)
+}
+
+/// the .env file [`dotenv`] loads: `.env.{profile}` when a profile is set in the environment,
+/// otherwise `.env`, searched from the current directory up to the root directory
+fn find_dotenv_file() -> dotenvy::Result<Option<PathBuf>> {
+    let dir = env::current_dir().map_err(dotenvy::Error::Io)?;
+    Ok(find_dotenv_file_from(
+        &dir,
+        get_profile_name_from_env().as_deref(),
+    ))
+}
+
+fn find_dotenv_file_from(dir: &Path, profile_name: Option<&str>) -> Option<PathBuf> {
+    let env_file = match profile_name {
+        Some(name) => format!(".env.{name}"),
+        None => ".env".to_owned(),
+    };
+    find_env_file_path(dir, &env_file)
 }
 
 /// load/decrypt env_file from a given path
@@ -122,11 +124,24 @@ pub fn from_read<R: Read>(reader: R) -> dotenvy::Result<()> {
 }
 
 pub fn from_read_iter<R: Read>(reader: R) -> dotenvy::Result<Vec<(String, String)>> {
+    from_read_iter_with_env(reader, |name| env::var(name).ok())
+}
+
+/// [`from_read_iter`] with the environment (profile and private key variables) read through `env_lookup`
+fn from_read_iter_with_env<R: Read>(
+    reader: R,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> dotenvy::Result<Vec<(String, String)>> {
     let mut items: Vec<(String, String)> = vec![];
     let entries = dotenvy::from_read_iter(reader).collect::<dotenvy::Result<Vec<_>>>()?;
     let public_key = get_public_key_from_entries(&entries);
-    let private_key =
-        get_private_key(&public_key, &get_profile_name_from_env()).map_err(|e| e.to_string());
+    let profile_name = crate::common::profile_name_from_env_lookup(&env_lookup);
+    let private_key = crate::common::find_private_key_with_env(
+        public_key.as_deref(),
+        &profile_name,
+        None,
+        &env_lookup,
+    );
     for (key, value) in entries {
         let plain_value = check_and_decrypt(&private_key, &public_key, value)?;
         items.push((key, plain_value));
@@ -136,8 +151,14 @@ pub fn from_read_iter<R: Read>(reader: R) -> dotenvy::Result<Vec<(String, String
 
 fn from_path_with_dotenvx<P: AsRef<Path>>(env_file: P, is_override: bool) -> dotenvy::Result<()> {
     if env_file.as_ref().exists() {
-        let dotenv_content = std::fs::read_to_string(&env_file).map_err(dotenvy::Error::Io)?;
-        if dotenv_content.contains("encrypted:") {
+        // parse everything first: the private key is only needed when a value is encrypted, an
+        // `encrypted:` text in a comment or inside a plain value must not require one (review §1.4)
+        let entries =
+            dotenvy::from_filename_iter(&env_file)?.collect::<dotenvy::Result<Vec<_>>>()?;
+        let items = if entries
+            .iter()
+            .any(|(_, value)| value.starts_with("encrypted:"))
+        {
             let public_key = get_public_key(&env_file);
             let profile_name = profile_name_of_path(env_file.as_ref());
             let private_key =
@@ -145,21 +166,18 @@ fn from_path_with_dotenvx<P: AsRef<Path>>(env_file: P, is_override: bool) -> dot
                     private_key_for_file(&public_key, &profile_name, env_file.as_ref())
                         .map_err(private_key_not_found)?,
                 );
-            // parse and decrypt everything before touching the environment:
+            // decrypt everything before touching the environment:
             // a failure must not leave it half loaded, like `from_read` (review §2.6)
-            let entries =
-                dotenvy::from_filename_iter(&env_file)?.collect::<dotenvy::Result<Vec<_>>>()?;
             let mut items = Vec::with_capacity(entries.len());
             for (key, value) in entries {
                 items.push((key, check_and_decrypt(&private_key, &public_key, value)?));
             }
-            for (key, value) in items {
-                set_env_var(&key, value, is_override);
-            }
-        } else if is_override {
-            dotenvy::from_filename_override(&env_file)?;
+            items
         } else {
-            dotenvy::from_filename(env_file)?;
+            entries
+        };
+        for (key, value) in items {
+            set_env_var(&key, value, is_override);
         }
     }
     Ok(())
@@ -320,6 +338,43 @@ mod tests {
     }
 
     #[test]
+    fn test_dotenv_iter_needs_no_type_annotations() {
+        // review §3.1: the unused generic parameter made `dotenv_iter()` fail to compile
+        let _: fn() -> dotenvy::Result<Vec<(String, String)>> = dotenv_iter;
+    }
+
+    #[test]
+    fn test_find_dotenv_file_from_searches_parents_with_profile() {
+        // review §3.1: the file is found upwards and the profile picks `.env.{profile}`,
+        // and from_path_iter on that file reads the keys of that same file
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("a").join("b");
+        fs::create_dir_all(&child).unwrap();
+        let profile = format!("t{}", uuid::Uuid::now_v7().simple());
+        fs::write(root.path().join(".env"), "KEY=base\n").unwrap();
+        fs::write(root.path().join(format!(".env.{profile}")), "KEY=profile\n").unwrap();
+
+        let base = find_dotenv_file_from(&child, None).unwrap();
+        assert_eq!(base, root.path().join(".env"));
+        assert_eq!(
+            from_path_iter(&base).unwrap(),
+            vec![("KEY".to_owned(), "base".to_owned())]
+        );
+
+        let with_profile = find_dotenv_file_from(&child, Some(&profile)).unwrap();
+        assert_eq!(with_profile, root.path().join(format!(".env.{profile}")));
+        assert_eq!(
+            from_path_iter(&with_profile).unwrap(),
+            vec![("KEY".to_owned(), "profile".to_owned())]
+        );
+
+        assert_eq!(
+            find_dotenv_file_from(&child, Some("missing-profile-x")),
+            None
+        );
+    }
+
+    #[test]
     #[ignore = "needs the private key of the repository's .env and mutates the process environment"]
     fn test_load() {
         unsafe {
@@ -327,6 +382,23 @@ mod tests {
         }
         dotenv_override().unwrap();
         assert_eq!(env::var("HELLO").unwrap(), "World");
+    }
+
+    #[test]
+    fn test_from_path_plain_file_mentioning_encrypted_needs_no_private_key() {
+        // review §1.4: `encrypted:` in a comment or inside a plain value is no encrypted value
+        let key = format!("DOTENVX_FROM_PATH_{}", uuid::Uuid::now_v7().simple());
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir
+            .path()
+            .join(format!(".env.t{}", uuid::Uuid::now_v7().simple()));
+        fs::write(
+            &env_file,
+            format!("# values are encrypted: later\n{key}=https://x/encrypted:foo\n"),
+        )
+        .unwrap();
+        from_path(&env_file).unwrap();
+        assert_eq!(env::var(&key).unwrap(), "https://x/encrypted:foo");
     }
 
     #[test]
@@ -365,8 +437,8 @@ mod tests {
         // Assuming the private key is set correctly in the environment,
         // The decryption will depend on the actual private key used
     }
-    /// self-contained: generated key pair, the private key is passed via `DOTENV_PRIVATE_KEY`
-    /// (verified against the public key, so it can't be picked up by other tests by mistake)
+    /// self-contained: generated key pair, the private key is passed via an injected `DOTENV_PRIVATE_KEY`,
+    /// the process environment is not touched (review §5.3)
     #[test]
     fn test_load_from_reader_iterator() {
         let (sk, pk) = ecies::utils::generate_keypair();
@@ -374,9 +446,8 @@ mod tests {
         let pk_hex = hex::encode(pk.serialize_compressed());
         let encrypted = encrypt_dotenvx_item(&pk_hex, "World").unwrap();
         let content = format!("DOTENV_PUBLIC_KEY={pk_hex}\nHELLO={encrypted}\nPLAIN=text\n");
-        unsafe { env::set_var("DOTENV_PRIVATE_KEY", &sk_hex) };
-        let items = from_read_iter(Cursor::new(content.as_bytes()));
-        unsafe { env::remove_var("DOTENV_PRIVATE_KEY") };
+        let env = |name: &str| (name == "DOTENV_PRIVATE_KEY").then(|| sk_hex.clone());
+        let items = from_read_iter_with_env(Cursor::new(content.as_bytes()), env);
         let items: HashMap<String, String> = items.unwrap().into_iter().collect();
         assert_eq!(items.get("HELLO").map(String::as_str), Some("World"));
         assert_eq!(items.get("PLAIN").map(String::as_str), Some("text"));
@@ -443,14 +514,21 @@ mod tests {
         let profile = format!("t{}", uuid::Uuid::now_v7().simple());
         let key_name = format!("DOTENV_PRIVATE_KEY_{}", profile.to_uppercase());
         let profile_name = Some(profile);
-        unsafe { env::set_var(&key_name, hex::encode(other_sk.serialize())) };
+        // the environment is injected, not set with `env::set_var` (review §5.3)
+        let env_with = |private_key: String| {
+            let key_name = key_name.clone();
+            move |name: &str| (name == key_name).then(|| private_key.clone())
+        };
+        let find = |private_key: String| {
+            crate::common::find_private_key_with_env(
+                Some(&pk_hex),
+                &profile_name,
+                None,
+                env_with(private_key),
+            )
+        };
         // the mismatched key is never returned for the public key
-        assert!(get_private_key(&Some(pk_hex.clone()), &profile_name).is_err());
-        unsafe { env::set_var(&key_name, &sk_hex) };
-        assert_eq!(
-            get_private_key(&Some(pk_hex), &profile_name).unwrap(),
-            sk_hex
-        );
-        unsafe { env::remove_var(&key_name) };
+        assert!(find(hex::encode(other_sk.serialize())).is_err());
+        assert_eq!(find(sk_hex.clone()).unwrap(), sk_hex);
     }
 }

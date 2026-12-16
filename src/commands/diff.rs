@@ -15,7 +15,16 @@ pub fn diff_command(command_matches: &ArgMatches) {
         .get_one::<String>("keys")
         .unwrap()
         .to_uppercase();
-    let key_names = key_names.split(',').collect::<Vec<&str>>();
+    // `diff "A, B"`: trim each name, and skip empty ones (`A,,B` / trailing comma)
+    let key_names = key_names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<&str>>();
+    if key_names.is_empty() {
+        eprintln!("No key names given.");
+        std::process::exit(1);
+    }
     let current_dir = std::env::current_dir().unwrap();
     let entries = list_env_files(current_dir, 1, &None);
     if entries.is_empty() {

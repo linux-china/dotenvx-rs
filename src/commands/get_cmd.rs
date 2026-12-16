@@ -48,13 +48,22 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
             decrypt_value(value)
         } else {
             // get key's value from the .env file
-            if let Ok(entries) = read_dotenv_file(&env_file)
-                && let Some(value) = entries.get(&key_name)
-            {
-                decrypt_value(value)
+            // a file that exists but does not parse is an error, not a missing key (review §2.9)
+            let entries = if std::path::Path::new(&env_file).is_file() {
+                match read_dotenv_file(&env_file) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                }
             } else {
-                "".to_string()
-            }
+                HashMap::new()
+            };
+            entries
+                .get(&key_name)
+                .map(decrypt_value)
+                .unwrap_or_default()
         };
         if format == "text" && plain_value.is_empty() {
             eprintln!("Key '{key_name}' not found in {env_file}");

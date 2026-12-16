@@ -17,15 +17,37 @@ pub fn decode_base64_lenient(value: &str) -> Result<Vec<u8>, base64ct::Error> {
 }
 
 /// Directory of the global dotenvx store: `$DOTENVX_DIR` if set, otherwise `$HOME/.dotenvx`.
-pub fn get_dotenvx_home() -> PathBuf {
+/// `None` when `DOTENVX_DIR` is unset and the home directory can't be determined (review §2.1).
+pub fn try_get_dotenvx_home() -> Option<PathBuf> {
     if let Ok(dotenvx_dir) = env::var("DOTENVX_DIR") {
-        return PathBuf::from(dotenvx_dir);
+        return Some(PathBuf::from(dotenvx_dir));
     }
-    dirs::home_dir().unwrap().join(".dotenvx")
+    dirs::home_dir().map(|home| home.join(".dotenvx"))
 }
 
+/// Directory of the global dotenvx store: `$DOTENVX_DIR` if set, otherwise `$HOME/.dotenvx`.
+///
+/// # Panics
+/// When `DOTENVX_DIR` is unset and the home directory can't be determined, use
+/// [`try_get_dotenvx_home`] to handle that case.
+pub fn get_dotenvx_home() -> PathBuf {
+    try_get_dotenvx_home()
+        .expect("the home directory is unknown, set DOTENVX_DIR to the dotenvx store directory")
+}
+
+/// Profile name from the first of `NODE_ENV`, `RUN_ENV`, `APP_ENV`, `SPRING_PROFILES_ACTIVE`,
+/// `MISE_ENV`, `STELA_ENV` and `SECRETSPEC_PROFILE` that names one.
+///
+/// A comma-separated value (`dev,prod`) gives its first non-blank item, trimmed; a variable with
+/// no such item (`""`, `" "`, `","`) is skipped, so `.env.` is never asked for (review §2.2).
 pub fn get_profile_name_from_env() -> Option<String> {
-    let env_vars = [
+    profile_name_from_env_lookup(|name| env::var(name).ok())
+}
+
+pub(crate) fn profile_name_from_env_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    const ENV_VARS: [&str; 7] = [
         "NODE_ENV",
         "RUN_ENV",
         "APP_ENV",
@@ -34,18 +56,14 @@ pub fn get_profile_name_from_env() -> Option<String> {
         "STELA_ENV",
         "SECRETSPEC_PROFILE",
     ];
-    for var in env_vars.iter() {
-        if let Ok(value) = env::var(var) {
-            if !value.is_empty() {
-                return if value.contains(',') {
-                    Some(value.split(',').next().unwrap().to_string())
-                } else {
-                    Some(value)
-                }
-            }
-        }
-    }
-    None
+    ENV_VARS.iter().find_map(|var| {
+        let value = lookup(var)?;
+        value
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// File names that start with `.env.` but are not env files of a profile (review §3.5).
@@ -75,12 +93,15 @@ pub fn get_profile_name_from_file(env_file: &str) -> Option<String> {
 }
 
 pub fn find_dotenv_keys_file() -> Option<PathBuf> {
-    let current_dir = env::current_dir().unwrap();
+    // the current directory may have been removed: no `.env.keys` then, never a panic (review §2.1)
+    let current_dir = env::current_dir().ok()?;
     find_dotenv_keys_file_by_path(&current_dir)
 }
 
+/// The first `.env.keys` file from `dir` upward. Only regular files count: a directory with that
+/// name is skipped, reading it would fail forever (review §1.1).
 pub fn find_dotenv_keys_file_by_path(dir: &Path) -> Option<PathBuf> {
-    if dir.join(".env.keys").exists() {
+    if dir.join(".env.keys").is_file() {
         return Some(dir.join(".env.keys"));
     } else if let Some(parent) = dir.parent() {
         return find_dotenv_keys_file_by_path(parent);
@@ -88,8 +109,10 @@ pub fn find_dotenv_keys_file_by_path(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The first `env_file_name` file from `dir` upward. Only regular files count: projects may use a
+/// `.env/` directory, which must not be read as an env file (review §1.1).
 pub fn find_env_file_path(dir: &Path, env_file_name: &str) -> Option<PathBuf> {
-    if dir.join(env_file_name).exists() {
+    if dir.join(env_file_name).is_file() {
         return Some(dir.join(env_file_name));
     } else if let Some(parent) = dir.parent() {
         return find_env_file_path(parent, env_file_name);
@@ -220,9 +243,10 @@ pub fn read_private_key_from_keys_file(keys_file: &Path, key_name: &str) -> Opti
     })?
 }
 
-/// The global key store `$DOTENVX_DIR/.env.keys.json` (default `$HOME/.dotenvx/.env.keys.json`).
-pub fn global_key_store_path() -> PathBuf {
-    get_dotenvx_home().join(".env.keys.json")
+/// The global key store `$DOTENVX_DIR/.env.keys.json` (default `$HOME/.dotenvx/.env.keys.json`),
+/// `None` when the home directory is unknown (review §2.1).
+pub fn global_key_store_path() -> Option<PathBuf> {
+    try_get_dotenvx_home().map(|home| home.join(".env.keys.json"))
 }
 
 /// Key store on a USB disk, used as a read-only fallback of the global key store.
@@ -272,14 +296,11 @@ pub fn find_private_key_in_key_store_json(json_text: &str, public_key: &str) -> 
 
 /// Find the private key of `public_key` in the global key store, then in the key store on a USB disk.
 pub fn find_private_key_in_global_store(public_key: &str) -> Option<String> {
-    [
-        Some(global_key_store_path()),
-        find_key_store_from_usb_disk(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|path| std::fs::read_to_string(path).ok())
-    .find_map(|json_text| find_private_key_in_key_store_json(&json_text, public_key))
+    [global_key_store_path(), find_key_store_from_usb_disk()]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .find_map(|json_text| find_private_key_in_key_store_json(&json_text, public_key))
 }
 
 /// Find the private key, shared by the CLI and the library (`run`, shims). Lookup order:
@@ -297,11 +318,25 @@ pub fn find_private_key(
     profile_name: &Option<String>,
     env_file: Option<&Path>,
 ) -> Result<String, String> {
+    find_private_key_with_env(public_key, profile_name, env_file, |name| {
+        env::var(name).ok()
+    })
+}
+
+/// Same as [`find_private_key`], but the `DOTENV_PRIVATE_KEY*` environment variables are read through
+/// `env_lookup` instead of the process environment, so tests can inject them without `env::set_var`
+/// (which is UB with tests running in parallel threads, review §5.3).
+pub fn find_private_key_with_env(
+    public_key: Option<&str>,
+    profile_name: &Option<String>,
+    env_file: Option<&Path>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
     let env_key_name = get_private_key_name(profile_name);
     let key_names = private_key_names(profile_name);
     let mut candidates: Vec<String> = Vec::new();
     for key_name in &key_names {
-        if let Ok(private_key) = env::var(key_name) {
+        if let Some(private_key) = env_lookup(key_name) {
             candidates.push(private_key);
         }
     }
@@ -330,7 +365,7 @@ pub fn find_private_key(
         candidates.push(private_key);
     }
     if env_key_name != "DOTENV_PRIVATE_KEY"
-        && let Ok(private_key) = env::var("DOTENV_PRIVATE_KEY")
+        && let Some(private_key) = env_lookup("DOTENV_PRIVATE_KEY")
     {
         candidates.push(private_key);
     }
@@ -351,6 +386,48 @@ pub fn find_private_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_profile_name_from_env_lookup() {
+        let cases: [(&str, Option<&str>); 9] = [
+            ("dev", Some("dev")),
+            ("dev,prod", Some("dev")),
+            (",dev", Some("dev")),
+            ("dev, prod", Some("dev")),
+            (" dev", Some("dev")),
+            (" , prod ", Some("prod")),
+            (" ", None),
+            (",", None),
+            ("", None),
+        ];
+        for (value, expected) in cases {
+            let only_spring =
+                |name: &str| (name == "SPRING_PROFILES_ACTIVE").then(|| value.to_string());
+            assert_eq!(
+                profile_name_from_env_lookup(only_spring).as_deref(),
+                expected,
+                "SPRING_PROFILES_ACTIVE={value:?}"
+            );
+            // a blank value falls through to the next variable
+            let with_later = |name: &str| match name {
+                "SPRING_PROFILES_ACTIVE" => Some(value.to_string()),
+                "MISE_ENV" => Some("test".to_string()),
+                _ => None,
+            };
+            assert_eq!(
+                profile_name_from_env_lookup(with_later).as_deref(),
+                Some(expected.unwrap_or("test")),
+                "SPRING_PROFILES_ACTIVE={value:?}, MISE_ENV=test"
+            );
+        }
+        // earlier variables win
+        let both = |name: &str| match name {
+            "NODE_ENV" => Some("node".to_string()),
+            "SPRING_PROFILES_ACTIVE" => Some("spring".to_string()),
+            _ => None,
+        };
+        assert_eq!(profile_name_from_env_lookup(both).as_deref(), Some("node"));
+    }
 
     #[test]
     fn test_find_private_key_in_key_store_json() {

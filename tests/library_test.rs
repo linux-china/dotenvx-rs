@@ -1,10 +1,13 @@
 //! Tests of the `dotenvx_rs` library API.
 //!
-//! Each test uses its own key pair and a unique profile name, the private key is passed through
-//! the `DOTENV_PRIVATE_KEY_{PROFILE}` environment variable, so the tests don't depend on (or touch)
-//! any `.env.keys` file or global key store and don't interfere with each other.
+//! Each test uses its own key pair and a unique profile name in its own temporary directory, the
+//! private key is written to the `.env.keys` next to the env file. No private key is passed through
+//! `env::set_var`, which is UB while other test threads read the environment (review §5.3), and the
+//! tests don't depend on the `.env.keys` of the repository or the global key store.
 
-use dotenvx_rs::common::{find_env_file_path, get_profile_name_from_file};
+use dotenvx_rs::common::{
+    find_env_file_path, find_private_key_with_env, get_profile_name_from_file,
+};
 use dotenvx_rs::dotenvx::{
     decrypt_dotenvx_item, encrypt_dotenvx_item, from_filename, from_filename_iter, from_path,
     from_path_iter, from_read_iter, get_private_key,
@@ -34,7 +37,7 @@ fn unique_profile() -> String {
 }
 
 /// Write `.env.{profile}` with an encrypted `SECRET` and a plain `PLAIN` entry,
-/// and export the private key as `DOTENV_PRIVATE_KEY_{PROFILE}`.
+/// and write the private key as `DOTENV_PRIVATE_KEY_{PROFILE}` to `dir/.env.keys`.
 fn write_profile_env_file(
     dir: &Path,
     profile: &str,
@@ -52,8 +55,17 @@ fn write_profile_env_file(
         ),
     )
     .unwrap();
-    unsafe { env::set_var(format!("DOTENV_PRIVATE_KEY_{upper}"), &kp.sk) };
+    write_keys_file(dir, profile, &kp.sk);
     path
+}
+
+fn write_keys_file(dir: &Path, profile: &str, private_key: &str) {
+    let upper = profile.to_uppercase();
+    fs::write(
+        dir.join(".env.keys"),
+        format!("DOTENV_PRIVATE_KEY_{upper}={private_key}\n"),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -102,11 +114,10 @@ fn from_path_iter_decrypts_entries_without_touching_env() {
 fn from_path_iter_fails_without_matching_private_key() {
     let dir = tempfile::tempdir().unwrap();
     let profile = unique_profile();
-    let upper = profile.to_uppercase();
     let kp = key_pair();
     let path = write_profile_env_file(dir.path(), &profile, &kp, "s3cr3t");
     // replace the private key with one that doesn't match the declared public key
-    unsafe { env::set_var(format!("DOTENV_PRIVATE_KEY_{upper}"), key_pair().sk) };
+    write_keys_file(dir.path(), &profile, &key_pair().sk);
     assert!(from_path_iter(&path).is_err());
 }
 
@@ -117,7 +128,8 @@ fn from_path_loads_decrypted_values_into_env() {
     let upper = profile.to_uppercase();
     let kp = key_pair();
     let path = write_profile_env_file(dir.path(), &profile, &kp, "s3cr3t");
-    // existing variables are overridden for security reasons
+    // existing variables are overridden for security reasons.
+    // `from_path` sets variables by design: the names are unique to this test, never a private key
     unsafe { env::set_var(format!("{upper}_PLAIN"), "old") };
 
     from_path(&path).unwrap();
@@ -152,16 +164,18 @@ fn from_read_iter_returns_plain_entries_without_public_key() {
 #[test]
 fn get_private_key_from_profile_env_var_must_match_public_key() {
     let profile = unique_profile();
-    let upper = profile.to_uppercase();
+    let key_name = format!("DOTENV_PRIVATE_KEY_{}", profile.to_uppercase());
     let kp = key_pair();
-    unsafe { env::set_var(format!("DOTENV_PRIVATE_KEY_{upper}"), &kp.sk) };
+    // the environment is injected instead of `env::set_var` (review §5.3)
+    let env = |name: &str| (name == key_name).then(|| kp.sk.clone());
     let profile = Some(profile);
-    assert_eq!(get_private_key(&None, &profile).unwrap(), kp.sk);
-    assert_eq!(
-        get_private_key(&Some(kp.pk.clone()), &profile).unwrap(),
-        kp.sk
-    );
-    assert!(get_private_key(&Some(key_pair().pk), &profile).is_err());
+    let find =
+        |public_key: Option<&str>| find_private_key_with_env(public_key, &profile, None, env);
+    assert_eq!(find(None).unwrap(), kp.sk);
+    assert_eq!(find(Some(&kp.pk)).unwrap(), kp.sk);
+    assert!(find(Some(&key_pair().pk)).is_err());
+    // `get_private_key` reads the process environment: nothing is set for this profile
+    assert!(get_private_key(&None, &profile).is_err());
 }
 
 #[test]
@@ -190,7 +204,10 @@ fn profile_name_from_file_name() {
 fn profile_name_from_file_name_edge_cases() {
     // only application-{profile}.properties carries a profile (review §3.5)
     assert_eq!(get_profile_name_from_file("my-app.properties"), None);
-    assert_eq!(get_profile_name_from_file("spring-boot-demo.properties"), None);
+    assert_eq!(
+        get_profile_name_from_file("spring-boot-demo.properties"),
+        None
+    );
     assert_eq!(get_profile_name_from_file("application-.properties"), None);
     assert_eq!(
         get_profile_name_from_file("application-dev-us.properties").as_deref(),

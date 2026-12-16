@@ -1,6 +1,6 @@
 use crate::commands::model::{DotenvxKeyStore, KeyPair};
 use crate::commands::{
-    EcKeyPair, find_all_keys, get_env_file_arg, get_private_key, get_private_key_for_file,
+    EcKeyPair, OrExit, find_all_keys, get_env_file_arg, get_private_key, get_private_key_for_file,
     get_private_key_name, get_public_key_for_file, get_public_key_name, keys_file_for_env_file,
     write_key_pair, write_private_key_to_file, write_public_key_to_file,
 };
@@ -109,10 +109,12 @@ pub fn keypair_command(command_matches: &ArgMatches, profile: &Option<String>) {
 }
 
 fn import_private_key() {
-    let private_key = rpassword::prompt_password("Private key: ").unwrap();
-    let group = rprompt::prompt_reply("Group: ").unwrap();
-    let name = rprompt::prompt_reply("Name: ").unwrap();
-    let profile = rprompt::prompt_reply("Profile: ").unwrap();
+    // without a TTY (or on EOF) the prompts fail: report it and exit 1, never panic (review §2.1)
+    let private_key =
+        rpassword::prompt_password("Private key: ").or_exit("failed to read the private key");
+    let group = rprompt::prompt_reply("Group: ").or_exit("failed to read the group");
+    let name = rprompt::prompt_reply("Name: ").or_exit("failed to read the name");
+    let profile = rprompt::prompt_reply("Profile: ").or_exit("failed to read the profile");
     if let Ok(pair) = EcKeyPair::from_input(private_key.trim()) {
         let public_key = pair.get_pk_hex();
         // store the normalized private key, not the raw input (may contain spaces or prefix)
@@ -120,7 +122,7 @@ fn import_private_key() {
         key_pair.group = non_empty(group);
         key_pair.name = non_empty(name);
         key_pair.profile = non_empty(profile);
-        write_key_pair(&key_pair).unwrap();
+        write_key_pair(&key_pair).or_exit("failed to write the global key store");
         println!(
             "{}",
             "✔ Private key imported successfully.".to_string().green()

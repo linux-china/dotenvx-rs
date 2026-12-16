@@ -318,8 +318,8 @@ fn decrypt_legacy_bytes(encrypted: &[u8], password: &str) -> anyhow::Result<Vec<
     aes_decrypt(&aes_key, nonce_bytes, ciphertext)
 }
 
-/// Write `bytes` to `path` atomically: write a 0600 `<path>.tmp` in the same directory,
-/// fsync it, then rename it over `path`. A crash never leaves a half-written `path`.
+/// Write `bytes` to `path` atomically: write a new 0600 temp file `<path>.<pid>.<random>.tmp`
+/// in the same directory (see [`create_tmp_file`]), fsync it, then rename it over `path`. A crash never leaves a half-written `path`.
 /// For files holding secrets (private keys, decrypted plaintext): the result is always 0600.
 pub fn write_file_atomic<P: AsRef<Path>>(path: P, bytes: &[u8]) -> anyhow::Result<()> {
     let path = resolve_symlink(path.as_ref());
@@ -352,9 +352,9 @@ fn replace_atomically(
     new_file_mode: u32,
     keep_mode: bool,
 ) -> anyhow::Result<()> {
-    let tmp_path = tmp_path_of(path);
+    let (tmp_path, tmp_file) = create_tmp_file(path, new_file_mode)?;
     let result = (|| -> anyhow::Result<()> {
-        write_and_sync_with_mode(&tmp_path, bytes, new_file_mode)?;
+        write_and_sync(tmp_file, bytes)?;
         #[cfg(unix)]
         if let (true, Ok(meta)) = (keep_mode, fs::metadata(path)) {
             fs::set_permissions(&tmp_path, meta.permissions())?;
@@ -371,19 +371,19 @@ fn replace_atomically(
     result
 }
 
-/// Encrypt `plain_bytes` into `output_file` safely: the ciphertext is written to
-/// `<output_file>.tmp` and fsynced, read back and decrypted to verify it round-trips,
-/// and only then renamed over `output_file`.
+/// Encrypt `plain_bytes` into `output_file` safely: the ciphertext is written to a new 0600
+/// temp file `<output_file>.<pid>.<random>.tmp` and fsynced, read back and decrypted to verify
+/// it round-trips, and only then renamed over `output_file`.
 pub fn encrypt_bytes_to_file<P: AsRef<Path>>(
     plain_bytes: &[u8],
     output_file: P,
     password: &str,
 ) -> anyhow::Result<()> {
     let output_file = output_file.as_ref();
-    let tmp_path = tmp_path_of(output_file);
+    let encrypted = encrypt_bytes(plain_bytes, password)?;
+    let (tmp_path, tmp_file) = create_tmp_file(output_file, 0o600)?;
     let result = (|| -> anyhow::Result<()> {
-        let encrypted = encrypt_bytes(plain_bytes, password)?;
-        write_and_sync(&tmp_path, &encrypted)?;
+        write_and_sync(tmp_file, &encrypted)?;
         // read back from disk and verify before replacing anything
         let verified = decrypt_file_to_bytes(&tmp_path, password)?;
         if verified != plain_bytes {
@@ -423,31 +423,43 @@ pub fn decrypt_file<P: AsRef<Path>>(
     write_file_atomic(output_file, &plain_bytes)
 }
 
-fn tmp_path_of(path: &Path) -> std::path::PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    path.with_file_name(name)
-}
-
-/// Create `path` as owner-only, write `bytes` and fsync.
-fn write_and_sync(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    write_and_sync_with_mode(path, bytes, 0o600)
-}
-
-/// Create `path` with `mode` (Unix, subject to umask), write `bytes` and fsync.
-/// A leftover file from an interrupted write is removed first, so `mode` always applies.
-fn write_and_sync_with_mode(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
-    let _ = fs::remove_file(path);
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
+/// Create a new temp file next to `path`, named `<file name>.<pid>.<random>.tmp`, with `mode`
+/// (Unix, subject to umask). The name is unique per write, so concurrent writers of the same
+/// file never touch each other's temp file, and an existing file (e.g. the user's own
+/// `.env.tmp`, or a leftover from an interrupted write) is never removed or overwritten:
+/// `create_new` fails on any existing name and another random name is tried.
+fn create_tmp_file(path: &Path, mode: u32) -> anyhow::Result<(std::path::PathBuf, File)> {
+    let file_name = path.file_name().unwrap_or_default();
+    let pid = std::process::id();
+    let mut last_error = None;
+    for _ in 0..16 {
+        let mut name = file_name.to_os_string();
+        name.push(format!(".{pid}.{:08x}.tmp", rand::random::<u32>()));
+        let tmp_path = path.with_file_name(name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match options.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_error = Some(e),
+            Err(e) => return Err(e.into()),
+        }
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut file: File = options.open(path)?;
+    Err(anyhow::anyhow!(
+        "failed to create a temp file next to {}: {}",
+        path.display(),
+        last_error.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+/// Write `bytes` to `file` and fsync.
+fn write_and_sync(mut file: File, bytes: &[u8]) -> anyhow::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -494,6 +506,60 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    fn file_names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_tmp_file_names_are_unique() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let env_file = dir.path().join(".env");
+        let (tmp1, _file1) = create_tmp_file(&env_file, 0o600)?;
+        let (tmp2, _file2) = create_tmp_file(&env_file, 0o600)?;
+        assert_ne!(tmp1, tmp2);
+        for tmp in [&tmp1, &tmp2] {
+            let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+            let prefix = format!(".env.{}.", std::process::id());
+            assert!(
+                name.starts_with(&prefix) && name.ends_with(".tmp"),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// review §3.13: concurrent writers never delete each other's temp file (Unix: on Windows a
+    /// rename over a file another writer is replacing at that moment can fail with access denied)
+    #[cfg(unix)]
+    #[test]
+    fn test_concurrent_atomic_writes_of_same_file() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let env_file = dir.path().join(".env");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let env_file = &env_file;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        write_file_atomic_keep_mode(env_file, format!("A={i}\n").as_bytes())
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let content = fs::read_to_string(&env_file)?;
+        assert!(
+            content.starts_with("A=") && content.ends_with('\n'),
+            "{content}"
+        );
+        assert_eq!(file_names_in(dir.path()), vec![".env"]);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_write_file_atomic_keep_mode() -> TestResult {
@@ -502,12 +568,16 @@ mod tests {
         let env_file = dir.path().join(".env");
         fs::write(&env_file, "A=1\n")?;
         fs::set_permissions(&env_file, fs::Permissions::from_mode(0o640))?;
-        // a leftover tmp from an interrupted write must not break the next write
-        fs::write(dir.path().join(".env.tmp"), "garbage")?;
+        // the user's own `.env.tmp` is neither used nor removed
+        fs::write(dir.path().join(".env.tmp"), "user data")?;
         write_file_atomic_keep_mode(&env_file, b"A=2\n")?;
         assert_eq!(fs::read_to_string(&env_file)?, "A=2\n");
         assert_eq!(mode_of(&env_file), 0o640);
-        assert!(!dir.path().join(".env.tmp").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".env.tmp"))?,
+            "user data"
+        );
+        assert_eq!(file_names_in(dir.path()), vec![".env", ".env.tmp"]);
         // new file: default permissions, not 0600
         let new_file = dir.path().join(".env.prod");
         write_file_atomic_keep_mode(&new_file, b"B=1\n")?;

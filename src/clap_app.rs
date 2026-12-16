@@ -182,6 +182,12 @@ pub fn build_dotenvx_app() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("if-exists")
+                .long("if-exists")
+                .help("Do nothing and exit 0 if the local env file does not exist, e.g. in wrapper scripts")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("value")
                 .help("Decrypt the encrypted value. If different environment, please use `dotenvx -p <profile> decrypt`")
                 .index(1)
@@ -366,27 +372,6 @@ pub fn build_dotenvx_app() -> Command {
                 .num_args(1)
                 .required(false),
         );
-    let _cloud_command = Command::new("cloud")
-        .about("Dotenv cloud operations, such as registration, send, sync etc.")
-        .subcommand(Command::new("signup").about("Sign up an account on Dotenvx cloud"))
-        .subcommand(Command::new("me").about("Display current user info on Dotenvx cloud"))
-        .subcommand(Command::new("send").about("Send secret to a user on Dotenvx cloud"))
-        .subcommand(
-            Command::new("sync")
-                .about("Send secret to a user on Dotenvx cloud")
-                .arg(
-                    Arg::new("env-file")
-                        .short('f')
-                        .long("env-file")
-                        .help("path to your env file for synchronization on Dotenvx cloud")
-                        .num_args(1)
-                        .required(false),
-                ),
-        )
-        .subcommand(
-            Command::new("backup")
-                .about("Encrypt and backup your $HOME/.dotenvx/.env.keys.aes on Dotenvx cloud"),
-        );
     Command::new("dotenvx")
         .version(VERSION)
         .author("linux_china <libing.chen@gmail.com>")
@@ -442,7 +427,6 @@ pub fn build_dotenvx_app() -> Command {
         .subcommand(linter_command)
         .subcommand(doctor_command)
         .subcommand(completion_command)
-    //.subcommand(cloud_command)
 }
 
 #[cfg(test)]

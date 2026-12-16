@@ -4,8 +4,8 @@ use crate::commands::{
     KeyPatterns, compile_key_patterns, construct_env_file_header, content_has_public_key_for_file,
     entry_line_count, get_env_file_arg, get_or_create_public_key_for_file,
     get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text,
-    is_public_key_name, is_sensitive_key, split_assignment, update_env_file,
-    write_public_key_to_file,
+    is_public_key_name, is_sensitive_key, line_ending_of, split_assignment, split_lines,
+    unquote_properties_value, update_env_file, with_line_ending, write_public_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -19,7 +19,15 @@ use std::io::BufReader;
 /// e.g. when the new private key can't be saved to a broken `.env.keys` (review §2.9).
 fn public_key_or_exit(env_file: &str) -> String {
     match get_or_create_public_key_for_file(env_file) {
-        Ok(public_key) => public_key,
+        // a malformed key (e.g. `dotenv.public.key=abc`) is reported before encrypting anything,
+        // with the file it came from (review §2.1)
+        Ok(public_key) => {
+            if let Err(e) = encrypt_env_item(&public_key, "") {
+                eprintln!("Error: invalid public key in {env_file} ({public_key}): {e}");
+                std::process::exit(1);
+            }
+            public_key
+        }
         Err(e) => {
             eprintln!("Error: {e}");
             std::process::exit(1);
@@ -73,11 +81,13 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
     if patterns.is_some() {
         hint = format!("keys in .env file: {env_file}");
     }
-    let (new_lines, is_changed) =
+    let (new_content, is_changed) =
         encrypt_content(&env_file, &file_content, entries, patterns.as_ref());
     // use the exact public key name for this file, the same check as `update_env_file`, see review #4:
     // a `DOTENV_PUBLIC_KEY_PROD` entry in `.env` must not count as `.env`'s own `DOTENV_PUBLIC_KEY`
     let has_public_key = content_has_public_key_for_file(&file_content, &env_file);
+    // lines added to the file use its line ending, a CRLF file stays CRLF (review §1.3)
+    let nl = line_ending_of(&file_content);
     // add the public key header when the file has none, also before signing an unchanged file and
     // for `--stdout`, otherwise `verify` can't find the public key of a signed file (review §3.10)
     let with_header = |body: &str| -> String {
@@ -85,20 +95,26 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             body.to_string()
         } else {
             let public_key_name = get_public_key_name_for_file(&env_file);
-            construct_env_file_header(&public_key_name, &public_key, &None, &None)
-                + "\n"
-                + body
+            let header = construct_env_file_header(&public_key_name, &public_key, &None, &None);
+            with_line_ending(&header, nl) + nl + body
+        }
+    };
+    let with_final_newline = |content: String| -> String {
+        if content.ends_with('\n') {
+            content
+        } else {
+            content + nl
         }
     };
     if is_stdout {
-        let new_content = with_header(&new_lines.join("\n"));
+        let new_content = with_header(&new_content);
         if is_sign_required {
-            println!(
-                "{}",
-                add_or_replace_signature(&env_file, &new_content).unwrap()
-            );
+            match add_or_replace_signature(&env_file, &new_content) {
+                Ok(signed) => print!("{}", with_final_newline(signed)),
+                Err(e) => sign_failed(&env_file, e),
+            }
         } else {
-            println!("{new_content}");
+            print!("{}", with_final_newline(new_content));
         }
         return;
     }
@@ -107,58 +123,59 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         if !is_sign_required {
             println!("{}", format!("✔ no changes ({env_file})").green());
         } else {
-            let new_content =
-                add_or_replace_signature(&env_file, &with_header(&file_content)).unwrap();
-            let new_content = if new_content.ends_with('\n') {
-                new_content
-            } else {
-                new_content + "\n"
-            };
-            crate::commands::write_env_file(&env_file_path, new_content.as_bytes()).unwrap();
+            let signed = add_or_replace_signature(&env_file, &with_header(&file_content))
+                .unwrap_or_else(|e| sign_failed(&env_file, e));
+            write_or_exit(&env_file_path, &with_final_newline(signed));
             println!("{}", format!("✔ sign added for ({env_file})").green());
         }
     } else {
-        let new_file_content = with_header(&new_lines.join("\n"));
+        let new_file_content = with_header(&new_content);
         if is_sign_required {
             // signing must be the last step before writing: the content is not changed afterward
-            let signed = add_or_replace_signature(&env_file, &new_file_content).unwrap();
-            let signed = if signed.ends_with('\n') {
-                signed
-            } else {
-                signed + "\n"
-            };
-            crate::commands::write_env_file(&env_file_path, signed.as_bytes()).unwrap();
-        } else {
-            update_env_file(&env_file, &public_key, &new_file_content);
-        }
-        if is_sign_required {
+            let signed = add_or_replace_signature(&env_file, &new_file_content)
+                .unwrap_or_else(|e| sign_failed(&env_file, e));
+            write_or_exit(&env_file_path, &with_final_newline(signed));
             println!(
                 "{}",
                 format!("✔ {hint} encrypted and signed ({env_file})").green()
             );
         } else {
+            update_env_file(&env_file, &public_key, &new_file_content);
             println!("{}", format!("✔ {hint} encrypted ({env_file})").green());
         }
     }
 }
 
+/// Exit with 1 when the file can't be signed, e.g. no matching private key (review §2.1).
+fn sign_failed(env_file: &str, e: Box<dyn std::error::Error>) -> ! {
+    eprintln!("Error: failed to sign {env_file}: {e}");
+    std::process::exit(1);
+}
+
+fn write_or_exit(env_file_path: &std::path::Path, content: &str) {
+    if let Err(e) = crate::commands::write_env_file(env_file_path, content.as_bytes()) {
+        eprintln!("Error: failed to write {}: {e}", env_file_path.display());
+        std::process::exit(1);
+    }
+}
+
 /// Replace every assignment of `file_content` whose value was encrypted by this run, keep every
-/// other line verbatim (review #1). `entries` are the parsed entries in file order, duplicates
-/// included: each occurrence of a key gets the encrypted text of its own value, not the last one
-/// (review #15). Returns the new lines and whether anything changed.
+/// other line verbatim (review #1), line endings included (review §1.3). `entries` are the parsed
+/// entries in file order, duplicates included: each occurrence of a key gets the encrypted text of
+/// its own value, not the last one (review #15). Returns the new content and whether anything changed.
 fn encrypt_content(
     env_file: &str,
     file_content: &str,
     entries: Vec<(String, String)>,
     patterns: Option<&KeyPatterns>,
-) -> (Vec<String>, bool) {
+) -> (String, bool) {
     let mut values: HashMap<String, VecDeque<String>> = HashMap::new();
     for (key, value) in entries {
         values.entry(key).or_default().push_back(value);
     }
     let is_properties = env_file.ends_with(".properties");
-    let lines: Vec<&str> = file_content.lines().collect();
-    let mut new_lines: Vec<String> = Vec::new();
+    let (lines, raw_lines) = split_lines(file_content);
+    let mut new_content = String::with_capacity(file_content.len());
     let mut is_changed = false;
     let mut i = 0;
     while i < lines.len() {
@@ -168,7 +185,7 @@ fn encrypt_content(
         } else {
             1
         };
-        let end = (i + line_count).min(lines.len());
+        let end = (i + line_count.max(1)).min(lines.len());
         let replacement = assignment.and_then(|(prefix, key, value_text)| {
             // consume this occurrence's value even when the line is kept, so that later
             // occurrences of the same key stay aligned with the parser
@@ -195,15 +212,19 @@ fn encrypt_content(
             })
         });
         if let Some(new_line) = replacement {
-            new_lines.push(new_line);
+            // the new line takes the ending of the entry's last line
+            new_content.push_str(&new_line);
+            new_content.push_str(crate::commands::ending_of(raw_lines[end - 1]));
             is_changed = true;
         } else {
             // keep the whole entry, continuation lines of a multi-line value included
-            new_lines.extend(lines[i..end].iter().map(|l| l.to_string()));
+            raw_lines[i..end]
+                .iter()
+                .for_each(|l| new_content.push_str(l));
         }
         i = end;
     }
-    (new_lines, is_changed)
+    (new_content, is_changed)
 }
 
 /// The trailing inline comment (`# note`) of a .env entry, `value_text` is the raw text after `=`.
@@ -254,12 +275,23 @@ pub fn encrypt_env_entries(
     if env_file.ends_with(".properties") {
         let f = File::open(env_file)?;
         let reader = BufReader::new(f);
+        // `read_into` takes no fallible callback: keep the first encryption error (e.g. an invalid
+        // `dotenv.public.key`) and return it after the loop instead of panicking (review §2.1)
+        let mut encrypt_error: Option<Box<dyn std::error::Error>> = None;
         PropertiesIter::new(reader).read_into(|key, value| {
+            if encrypt_error.is_some() {
+                return;
+            }
+            // strip the surrounding quotes like the read side (`read_dotenv_file`), otherwise
+            // `db.password="secret"` would be encrypted as `"secret"` (review §2.3)
+            let value = unquote_properties_value(value);
             if !value.starts_with("encrypted:") {
                 // same (case-insensitive) rule as `set`, `sync` and `doctor`, see review #24
                 if is_sensitive_key(&key) {
-                    let encrypted_text = encrypt_env_item(public_key, &value).unwrap();
-                    entries.push((key, encrypted_text));
+                    match encrypt_env_item(public_key, &value) {
+                        Ok(encrypted_text) => entries.push((key, encrypted_text)),
+                        Err(e) => encrypt_error = Some(e),
+                    }
                 } else {
                     entries.push((key, value));
                 }
@@ -267,6 +299,9 @@ pub fn encrypt_env_entries(
                 entries.push((key, value));
             }
         })?;
+        if let Some(e) = encrypt_error {
+            return Err(e);
+        }
     } else {
         for item in dotenvx_rs::raw_env::from_path_iter(env_file)? {
             let (key, value) = &item?;
@@ -393,6 +428,34 @@ mod tests {
         );
     }
 
+    /// review §2.3: a quoted `.properties` value is encrypted without its quotes, the same value
+    /// `get` returns before encryption.
+    #[test]
+    fn test_encrypt_env_entries_properties_strips_quotes() {
+        let kp = EcKeyPair::generate();
+        let (pk, sk) = (kp.get_pk_hex(), kp.get_sk_hex());
+        let already = encrypt_env_item(&pk, "kept").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join("application.properties");
+        fs::write(
+            &env_file,
+            format!("db.password=\"secret\"\napi.token=\"\napp.secret=\"{already}\"\n"),
+        )
+        .unwrap();
+        let entries: HashMap<_, _> = encrypt_env_entries(env_file.to_str().unwrap(), &pk)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            decrypt_env_item(&sk, &entries["db.password"]).unwrap(),
+            "secret"
+        );
+        // a lone `"` is no quoted value and is kept as written
+        assert_eq!(decrypt_env_item(&sk, &entries["api.token"]).unwrap(), "\"");
+        // a quoted value that is already encrypted is not encrypted again
+        assert_eq!(entries["app.secret"], already);
+    }
+
     fn decrypted_lines(sk: &str, lines: &[String]) -> Vec<String> {
         lines
             .iter()
@@ -418,8 +481,9 @@ mod tests {
         fs::write(&env_file, content).unwrap();
         let env_file = env_file.to_str().unwrap();
         let entries = encrypt_env_entries(env_file, &pk).unwrap();
-        let (lines, changed) = encrypt_content(env_file, content, entries, None);
+        let (new_content, changed) = encrypt_content(env_file, content, entries, None);
         assert!(changed);
+        let lines: Vec<String> = new_content.lines().map(String::from).collect();
         assert_eq!(
             decrypted_lines(&sk, &lines),
             vec![
@@ -444,7 +508,8 @@ mod tests {
         let env_file = env_file.to_str().unwrap();
         let entries = encrypt_env_entries(env_file, &pk).unwrap();
         let patterns = compile_key_patterns(&["A".to_string()], env_file).unwrap();
-        let (lines, _) = encrypt_content(env_file, &content, entries, Some(&patterns));
+        let (new_content, _) = encrypt_content(env_file, &content, entries, Some(&patterns));
+        let lines: Vec<String> = new_content.lines().map(String::from).collect();
         assert_eq!(
             decrypted_lines(&sk, &lines),
             vec!["A=<old>", "B=1", "A=<new>"]

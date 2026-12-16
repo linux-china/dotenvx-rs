@@ -1,8 +1,8 @@
 use crate::commands::framework::detect_framework;
 use crate::commands::model::KeyPair;
 use crate::commands::{
-    EcKeyPair, KEYS_FILE_NAME, create_env_file, get_dotenvx_home, get_env_file_arg,
-    get_private_key_name, get_private_key_name_for_file, is_public_key_included,
+    EcKeyPair, KEYS_FILE_NAME, OrExit, create_env_file, get_dotenvx_home, get_env_file_arg,
+    get_private_key_name, get_private_key_name_for_file, home_dir_or_exit, is_public_key_included,
     keys_file_for_env_file, private_key_exists_in_file, write_key_pair, write_key_pairs,
     write_private_key_to_file,
 };
@@ -138,9 +138,11 @@ fn generate_kp_and_export() {
 }
 
 fn create_global_env_keys(profile: &Option<String>) {
-    let keys_file_path = dirs::home_dir().unwrap().join(KEYS_FILE_NAME);
+    let keys_file_path = home_dir_or_exit().join(KEYS_FILE_NAME);
+    let keys_file_display = keys_file_path.display().to_string();
     if keys_file_path.exists() {
-        let file_content = fs::read_to_string(&keys_file_path).unwrap();
+        let file_content = fs::read_to_string(&keys_file_path)
+            .or_exit(format!("failed to read {keys_file_display}"));
         let private_key_name = get_private_key_name(profile);
         if file_content.contains(&format!("{private_key_name}=")) {
             eprintln!("{} already exists.", private_key_name.red());
@@ -151,7 +153,7 @@ fn create_global_env_keys(profile: &Option<String>) {
             let new_line = format!("{private_key_name}=\"{private_key}\"");
             let new_file_content = format!("{}\n{}\n", file_content.trim_end(), new_line);
             crate::commands::write_private_file(&keys_file_path, new_file_content.as_bytes())
-                .unwrap();
+                .or_exit(format!("failed to write {keys_file_display}"));
             let key_pair = KeyPair::from(
                 &kp.get_pk_hex(),
                 &private_key,
@@ -159,7 +161,7 @@ fn create_global_env_keys(profile: &Option<String>) {
                 &Some("app".to_owned()),
                 profile,
             );
-            write_key_pair(&key_pair).unwrap();
+            write_key_pair(&key_pair).or_exit("failed to write the global key store");
             eprintln!(
                 "{}",
                 format!("{private_key_name} added to $HOME/.env.keys").green()
@@ -206,9 +208,9 @@ fn create_global_env_keys(profile: &Option<String>) {
 "#
         );
         crate::commands::write_private_file(&keys_file_path, file_content.trim_start().as_bytes())
-            .unwrap();
+            .or_exit(format!("failed to write {keys_file_display}"));
         // write key pairs to global .env.keys.json file
-        write_key_pairs(&key_pairs).unwrap();
+        write_key_pairs(&key_pairs).or_exit("failed to write the global key store");
         println!(
             "{}",
             format!(

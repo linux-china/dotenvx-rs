@@ -3,8 +3,8 @@ use crate::commands::model::{KeyPair, get_signature, sign_and_update_env_file_co
 use crate::commands::{
     EcKeyPair, construct_env_file_header, dotenv_keys_files_for_env_file, get_env_file_arg,
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
-    get_public_key_name_for_file, is_env_file_name, is_public_key_name, read_dotenv_file,
-    read_public_key_from_file, trim_private_key, write_env_file, write_key_pair,
+    get_public_key_name_for_file, is_env_file_name, is_public_key_name, public_key_names_for_file,
+    read_dotenv_file, read_public_key_from_file, trim_private_key, write_env_file, write_key_pair,
     write_private_key_to_file,
 };
 use clap::ArgMatches;
@@ -51,6 +51,7 @@ fn rotate_env_file(env_file: &str, profile: &Option<String>) -> Result<(), Strin
         &raw_entries,
         old_private_key.as_deref(),
         old_public_key.as_deref(),
+        &public_key_names_for_file(env_file),
         &new_pk,
     )?;
     let mut new_content = if rotated.public_key_replaced {
@@ -62,14 +63,17 @@ fn rotate_env_file(env_file: &str, profile: &Option<String>) -> Result<(), Strin
             &None,
             &None,
         );
-        format!("{header}\n{}", rotated.content)
+        // lines added to a CRLF file are CRLF too (review §1.3)
+        let nl = crate::commands::line_ending_of(&rotated.content);
+        let header = crate::commands::with_line_ending(&header, nl);
+        format!("{header}{nl}{}", rotated.content)
     };
     let was_signed = get_signature(&file_content).is_some();
     if was_signed {
         new_content =
             sign_and_update_env_file_content(&new_sk, &new_content).map_err(|e| e.to_string())?;
         if !new_content.ends_with('\n') {
-            new_content.push('\n');
+            new_content.push_str(crate::commands::line_ending_of(&new_content));
         }
     }
 
@@ -327,12 +331,16 @@ struct RotatedContent {
 /// public key, touching nothing else. A value is only rotated when the real parser agrees on
 /// its key and value (`raw_entries`); an `encrypted:` value the scanner sees but the parser
 /// doesn't confirm aborts the rotation instead of leaving undecryptable data behind.
+/// A `DOTENV_PUBLIC_KEY*` line is replaced when it holds `old_public_key`; without an old public
+/// key only a line named after the file itself (`own_public_key_names`) is, the public keys of
+/// other profiles are never touched (review §3.20).
 fn rotate_content(
     content: &str,
     is_properties: bool,
     raw_entries: &HashSet<(String, String)>,
     old_private_key: Option<&str>,
     old_public_key: Option<&str>,
+    own_public_key_names: &[String],
     new_public_key: &str,
 ) -> Result<RotatedContent, String> {
     let mut output = String::with_capacity(content.len());
@@ -357,7 +365,10 @@ fn rotate_content(
             reencrypted += 1;
             Some(encrypt_env_item(new_public_key, &plain).map_err(|e| e.to_string())?)
         } else if is_public_key_name(key)
-            && old_public_key.is_none_or(|pk| pk == value.token.trim())
+            && match old_public_key {
+                Some(pk) => pk == value.token.trim(),
+                None => own_public_key_names.iter().any(|name| name == key),
+            }
         {
             public_key_replaced = true;
             Some(new_public_key.to_owned())
@@ -487,6 +498,53 @@ mod tests {
         assert!(!env_var.contains("no .env.keys was updated"));
     }
 
+    fn names(name: &str) -> Vec<String> {
+        vec![name.to_owned()]
+    }
+
+    #[test]
+    fn test_rotate_content_without_old_public_key_keeps_other_profiles() {
+        let new = EcKeyPair::generate();
+        let dev = EcKeyPair::generate().get_pk_hex();
+        let prod = EcKeyPair::generate().get_pk_hex();
+        let content = format!(
+            "DOTENV_PUBLIC_KEY_DEV=\"{dev}\"\nDOTENV_PUBLIC_KEY_PROD=\"{prod}\"\nDOTENV_PUBLIC_KEY_TEST=\nPLAIN=1\n"
+        );
+        let raw = raw_of(&content);
+        // no own public key line: nothing is replaced, the caller adds a header
+        let rotated = rotate_content(
+            &content,
+            false,
+            &raw,
+            None,
+            None,
+            &names("DOTENV_PUBLIC_KEY"),
+            &new.get_pk_hex(),
+        )
+        .unwrap();
+        assert!(!rotated.public_key_replaced);
+        assert_eq!(rotated.content, content);
+        // an empty own public key line is filled, the other profiles are kept
+        let rotated = rotate_content(
+            &content,
+            false,
+            &raw,
+            None,
+            None,
+            &names("DOTENV_PUBLIC_KEY_TEST"),
+            &new.get_pk_hex(),
+        )
+        .unwrap();
+        assert!(rotated.public_key_replaced);
+        assert_eq!(
+            rotated.content,
+            format!(
+                "DOTENV_PUBLIC_KEY_DEV=\"{dev}\"\nDOTENV_PUBLIC_KEY_PROD=\"{prod}\"\nDOTENV_PUBLIC_KEY_TEST={}\nPLAIN=1\n",
+                new.get_pk_hex()
+            )
+        );
+    }
+
     #[test]
     fn test_rotate_content_keeps_lines_and_plain_values() {
         let old = EcKeyPair::generate();
@@ -505,6 +563,7 @@ mod tests {
             &raw,
             Some(&old.get_sk_hex()),
             Some(&old.get_pk_hex()),
+            &names("DOTENV_PUBLIC_KEY"),
             &new.get_pk_hex(),
         )
         .unwrap();
@@ -536,6 +595,7 @@ mod tests {
             &raw_of(&content),
             Some(&other.get_sk_hex()),
             None,
+            &names("DOTENV_PUBLIC_KEY"),
             &other.get_pk_hex(),
         );
         assert!(result.is_err());
@@ -564,6 +624,7 @@ mod tests {
             &raw,
             Some(&old.get_sk_hex()),
             Some(&old.get_pk_hex()),
+            &names("dotenv.public.key"),
             &new.get_pk_hex(),
         )
         .unwrap();

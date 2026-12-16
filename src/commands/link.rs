@@ -88,8 +88,8 @@ fn replace_python_with_wrapper(python_path: &Path) -> Result<LinkOutcome, String
         r#"#!/bin/bash
 {PYTHON_WRAPPER_MARKER}
 
-# load .env by dotenvx
-eval "$( dotenvx decrypt --stdout --format shell )"
+# load .env by dotenvx, nothing to load (and no error) without an env file
+eval "$( dotenvx decrypt --if-exists --stdout --format shell )"
 # Execute python3 command with arguments
 exec {} "$@"
 "#,
@@ -137,7 +137,9 @@ mod tests {
         let first = std::fs::read_to_string(&python).unwrap();
         assert!(first.contains(PYTHON_WRAPPER_MARKER));
         assert!(first.contains(&format!("exec '{}' \"$@\"", real.display())));
-        assert!(first.contains(r#"eval "$( dotenvx decrypt --stdout --format shell )""#));
+        assert!(
+            first.contains(r#"eval "$( dotenvx decrypt --if-exists --stdout --format shell )""#)
+        );
 
         assert_eq!(
             replace_python_with_wrapper(&python),

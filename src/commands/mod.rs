@@ -19,6 +19,32 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 use walkdir::DirEntry;
 
+/// Print `Error: {message}` and exit 1. The CLI uses it instead of `unwrap()`: a panic aborts
+/// with exit code 134 in release builds (`panic = "abort"`), see review §2.1.
+pub fn exit_with_error(message: impl std::fmt::Display) -> ! {
+    eprintln!("{}", format!("Error: {message}").red());
+    std::process::exit(1);
+}
+
+/// `result.or_exit("failed to write .env")` prints `Error: failed to write .env: {error}` and exits 1
+/// on error (review §2.1).
+pub trait OrExit<T> {
+    fn or_exit(self, context: impl std::fmt::Display) -> T;
+}
+
+impl<T, E: std::fmt::Display> OrExit<T> for Result<T, E> {
+    fn or_exit(self, context: impl std::fmt::Display) -> T {
+        self.unwrap_or_else(|e| exit_with_error(format!("{context}: {e}")))
+    }
+}
+
+/// The UTF-8 file name of `path`, an error for `..`, `/` or a non UTF-8 name (review §2.1).
+pub fn file_name_of(path: &Path) -> Result<&str, String> {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("{} is not a file path", path.display()))
+}
+
 pub mod crypt_util;
 pub mod decrypt;
 pub mod del_cmd;
@@ -34,16 +60,30 @@ pub mod run;
 pub mod set_cmd;
 pub mod verify;
 
-pub mod cloud;
 pub mod completion;
 pub mod doctor;
-pub mod dotenvx_cloud;
 pub mod framework;
 pub mod link;
 pub mod linter;
 pub mod sync;
 
-pub use dotenvx_rs::common::{get_dotenvx_home, get_private_key_name};
+pub use dotenvx_rs::common::get_private_key_name;
+
+/// The global dotenvx store directory (`$DOTENVX_DIR` or `$HOME/.dotenvx`); exits 1 with an
+/// error instead of panicking when the home directory is unknown (review §2.1).
+pub fn get_dotenvx_home() -> PathBuf {
+    dotenvx_rs::common::try_get_dotenvx_home().unwrap_or_else(|| {
+        exit_with_error(
+            "the home directory is unknown, set DOTENVX_DIR to the dotenvx store directory",
+        )
+    })
+}
+
+/// The home directory; exits 1 with an error instead of panicking when it is unknown (review §2.1).
+pub fn home_dir_or_exit() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| exit_with_error("the home directory is unknown, set the HOME variable"))
+}
 
 pub fn is_sensitive_key(key_name: &str) -> bool {
     let encrypted_patterns = [
@@ -102,7 +142,7 @@ pub fn restrict_file_permissions<P: AsRef<Path>>(path: P) {
 }
 
 /// Write a file holding secrets (private keys, decrypted plaintext) without ever exposing it
-/// to other users, atomically: the content goes to a new 0600 `<path>.tmp`, is fsynced and then
+/// to other users, atomically: the content goes to a new 0600 temp file `<path>.<pid>.<random>.tmp`, is fsynced and then
 /// renamed over `path`, so an interruption never leaves an empty or half-written file (see review #7).
 pub fn write_private_file<P: AsRef<Path>>(path: P, bytes: &[u8]) -> io::Result<()> {
     crypt_util::write_file_atomic(path, bytes).map_err(io::Error::other)
@@ -221,7 +261,7 @@ pub fn read_dotenv_file<P: AsRef<Path>>(
     path: P,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let mut entries: HashMap<String, String> = HashMap::new();
-    let file_name = path.as_ref().file_name().and_then(|s| s.to_str()).unwrap();
+    let file_name = file_name_of(path.as_ref())?;
     if file_name.ends_with(".properties") {
         let f = File::open(path)?;
         let reader = BufReader::new(f);
@@ -229,11 +269,67 @@ pub fn read_dotenv_file<P: AsRef<Path>>(
             entries.insert(key, unquote_properties_value(value));
         })?;
     } else {
-        for (key, value) in dotenvx_rs::raw_env::from_path_iter(path)?.flatten() {
-            entries.insert(key.clone(), value.clone());
-        }
+        let source = path.as_ref().display().to_string();
+        collect_raw_entries(
+            dotenvx_rs::raw_env::from_path_iter(&path)?,
+            &mut entries,
+            &source,
+        )?;
     }
     Ok(entries)
+}
+
+/// Collect the entries of a raw dotenv iterator. The first error is returned: an I/O error
+/// repeats on every call (e.g. reading a directory), `.flatten()` would loop forever
+/// (review §1.1); a line that does not parse (e.g. an unclosed quote, which swallows the rest of
+/// the file) must not make the keys after it silently disappear (review §2.9). `source` names
+/// the file or URL in the error message.
+fn collect_raw_entries<R: io::Read>(
+    iter: dotenvx_rs::raw_env::Iter<R>,
+    entries: &mut HashMap<String, String>,
+    source: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut previous_key: Option<String> = None;
+    for item in iter {
+        match item {
+            Ok((key, value)) => {
+                previous_key = Some(key.clone());
+                entries.insert(key, value);
+            }
+            Err(dotenvy::Error::Io(e)) => return Err(e.into()),
+            Err(e) => {
+                let hint = line_parse_hint(&e, previous_key.as_deref());
+                return Err(format!("failed to parse {source}: {hint}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Describe a parse error without its text: the text of a bad line may hold a secret (and with
+/// an unclosed quote it is the whole rest of the file, private keys of `.env.keys` included),
+/// so only key names are shown: the bad entry's own key when the error text starts with it (a
+/// bad value only carries the value), else the key of the entry before it.
+fn line_parse_hint(error: &dotenvy::Error, previous_key: Option<&str>) -> String {
+    let dotenvy::Error::LineParse(text, index) = error else {
+        return error.to_string();
+    };
+    let key = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_once('='))
+        .map(|(key, _)| key.trim().trim_start_matches("export ").trim())
+        .filter(|key| !key.is_empty());
+    let entry = match (key, previous_key) {
+        (Some(key), _) => format!("the entry of `{key}`"),
+        (None, Some(previous)) => format!("the entry after `{previous}`"),
+        (None, None) => "the first entry".to_owned(),
+    };
+    if *index >= text.len() {
+        format!("{entry} has an unclosed quote, it runs to the end of the file")
+    } else {
+        format!("{entry} is not a valid line")
+    }
 }
 
 pub fn read_dotenv_url(
@@ -243,9 +339,11 @@ pub fn read_dotenv_url(
     let mut entries: HashMap<String, String> = HashMap::new();
     let body = read_content_from_dotenv_url(file_url, headers)?;
     let reader = io::Cursor::new(body.into_bytes());
-    for (key, value) in dotenvx_rs::raw_env::from_read_iter(reader).flatten() {
-        entries.insert(key.clone(), value.clone());
-    }
+    collect_raw_entries(
+        dotenvx_rs::raw_env::from_read_iter(reader),
+        &mut entries,
+        file_url,
+    )?;
     Ok(entries)
 }
 
@@ -303,10 +401,28 @@ pub fn get_private_key_for_public_key(
     profile_name: &Option<String>,
     env_file: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    Ok(dotenvx_rs::common::find_private_key(
+    get_private_key_for_public_key_with_env(public_key, profile_name, env_file, &process_env)
+}
+
+/// Reads environment variables. The key lookups take it as a parameter, so tests can inject
+/// variables instead of calling `env::set_var` from parallel test threads (review §5.3).
+type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn process_env(name: &str) -> Option<String> {
+    env::var(name).ok()
+}
+
+fn get_private_key_for_public_key_with_env(
+    public_key: &str,
+    profile_name: &Option<String>,
+    env_file: Option<&str>,
+    env_lookup: EnvLookup,
+) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(dotenvx_rs::common::find_private_key_with_env(
         Some(public_key),
         profile_name,
         env_file.map(Path::new),
+        env_lookup,
     )?)
 }
 
@@ -321,21 +437,34 @@ fn dotenv_keys_files_for_env_file(env_file: &str, profile_name: &Option<String>)
 pub fn get_private_key(
     profile_name: &Option<String>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if let Some(public_key) = declared_public_key(profile_name)? {
-        return get_private_key_for_public_key(&public_key, profile_name, None);
+    get_private_key_with_env(profile_name, &process_env)
+}
+
+fn get_private_key_with_env(
+    profile_name: &Option<String>,
+    env_lookup: EnvLookup,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(public_key) = declared_public_key(profile_name, env_lookup)? {
+        return get_private_key_for_public_key_with_env(
+            &public_key,
+            profile_name,
+            None,
+            env_lookup,
+        );
     }
     let env_key_name = get_private_key_name(profile_name);
-    lookup_private_key(profile_name)?
+    lookup_private_key(profile_name, env_lookup)?
         .ok_or_else(|| format!("Private key not found: {env_key_name}").into())
 }
 
 fn lookup_private_key(
     profile_name: &Option<String>,
+    env_lookup: EnvLookup,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let key_names = private_key_names(profile_name);
     let dotenv_keys_file_path = get_dotenv_keys_file_path(profile_name);
     let key_entries = if let Some(file_path) = &dotenv_keys_file_path
-        && file_path.exists()
+        && file_path.is_file()
     {
         read_dotenv_file(file_path)?
     } else {
@@ -343,7 +472,7 @@ fn lookup_private_key(
     };
     // same order as get_private_key_for_public_key: environment variable first, then .env.keys
     for key_name in &key_names {
-        if let Ok(private_key) = env::var(key_name) {
+        if let Some(private_key) = env_lookup(key_name) {
             return Ok(Some(trim_private_key(private_key)));
         }
     }
@@ -362,7 +491,7 @@ fn lookup_private_key(
 pub fn get_or_create_private_key(
     profile_name: &Option<String>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if let Some(private_key) = lookup_private_key(profile_name)? {
+    if let Some(private_key) = lookup_private_key(profile_name, &process_env)? {
         return Ok(private_key);
     }
     let env_key_name = get_private_key_name(profile_name);
@@ -382,7 +511,7 @@ pub fn get_or_create_private_key(
     let previous_content = fs::read(&file_path).ok();
     write_private_key_to_file(&file_path, &env_key_name, &key_pair, false)?;
     // make sure the new private key is persisted, otherwise values encrypted with it can never be decrypted
-    match lookup_private_key(profile_name) {
+    match lookup_private_key(profile_name, &process_env) {
         Ok(Some(saved_key)) if saved_key == private_key_hex => Ok(saved_key),
         _ => {
             // roll back the line just written: a line that does not parse breaks the file (review §1.2)
@@ -481,6 +610,7 @@ pub fn get_public_key(profile_name: &Option<String>) -> Result<String, Box<dyn s
 /// or under the dotenvx home for `g_` profiles) or in `DOTENV_PUBLIC_KEY_{PROFILE}`. Never derived from a private key.
 fn declared_public_key(
     profile_name: &Option<String>,
+    env_lookup: EnvLookup,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let env_key_name = get_public_key_name(profile_name);
     let env_file_name = if let Some(name) = profile_name {
@@ -494,7 +624,7 @@ fn declared_public_key(
         find_env_file_path(&env::current_dir()?, &env_file_name)
             .unwrap_or_else(|| PathBuf::from(env_file_name))
     };
-    let entries = if dotenv_file_path.exists() {
+    let entries = if dotenv_file_path.is_file() {
         read_dotenv_file(&dotenv_file_path)?
     } else {
         HashMap::new()
@@ -511,7 +641,7 @@ fn declared_public_key(
         }
     }
     // read from environment variables
-    if let Ok(public_key) = env::var(&env_key_name)
+    if let Some(public_key) = env_lookup(&env_key_name)
         && !public_key.trim().is_empty()
     {
         return Ok(Some(public_key.trim().to_owned()));
@@ -523,7 +653,7 @@ fn resolve_public_key(
     profile_name: &Option<String>,
     create: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if let Some(public_key) = declared_public_key(profile_name)? {
+    if let Some(public_key) = declared_public_key(profile_name, &process_env)? {
         return Ok(public_key);
     }
     // get public key from the default private key
@@ -575,12 +705,13 @@ pub fn create_env_file<P: AsRef<Path>>(
     group: &Option<String>,
     name: &Option<String>,
 ) {
-    let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
+    let display = env_file.as_ref().display();
+    let file_name = file_name_of(env_file.as_ref()).unwrap_or_else(|e| exit_with_error(e));
     let env_pub_key_name = get_public_key_name_for_file(file_name);
     let header_text = if file_name.ends_with(".properties") && env_file.as_ref().exists() {
         let mut app_name: Option<String> = name.clone();
         let mut app_group: Option<String> = group.clone();
-        let f = File::open(&env_file).unwrap();
+        let f = File::open(&env_file).or_exit(format!("failed to open {display}"));
         let reader = BufReader::new(f);
         PropertiesIter::new(reader)
             .read_into(|key, value| {
@@ -590,16 +721,18 @@ pub fn create_env_file<P: AsRef<Path>>(
                     app_group = Some(value);
                 }
             })
-            .unwrap();
+            .or_exit(format!("failed to read {display}"));
         construct_env_file_header(&env_pub_key_name, public_key, &app_group, &app_name)
     } else {
         construct_env_file_header(&env_pub_key_name, public_key, group, name)
     };
     if env_file.as_ref().exists() {
-        let file_content = fs::read_to_string(&env_file).unwrap();
+        let file_content =
+            fs::read_to_string(&env_file).or_exit(format!("failed to read {display}"));
         if !content_has_public_key_for_file(&file_content, file_name) {
             let file_content = format!("{}\n{}", header_text.trim(), file_content);
-            write_env_file(&env_file, file_content.as_bytes()).unwrap();
+            write_env_file(&env_file, file_content.as_bytes())
+                .or_exit(format!("failed to write {display}"));
             println!(
                 "{}",
                 format!("✔ A new public key added in {file_name} file").green()
@@ -614,23 +747,26 @@ pub fn create_env_file<P: AsRef<Path>>(
         // create parent directory if it does not exist
         if let Some(parent_dir) = env_file.as_ref().parent() {
             if !parent_dir.exists() {
-                fs::create_dir_all(parent_dir).unwrap();
+                fs::create_dir_all(parent_dir)
+                    .or_exit(format!("failed to create {}", parent_dir.display()));
             }
         }
         if file_content.ends_with("\n") {
-            write_env_file(&env_file, file_content.trim_start().as_bytes()).unwrap();
+            write_env_file(&env_file, file_content.trim_start().as_bytes())
+                .or_exit(format!("failed to write {display}"));
         } else {
             write_env_file(
                 &env_file,
                 format!("{}\n", file_content.trim_start()).as_bytes(),
             )
-            .unwrap();
+            .or_exit(format!("failed to write {display}"));
         }
     }
 }
 
 pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &str) {
-    let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
+    let display = env_file.as_ref().display();
+    let file_name = file_name_of(env_file.as_ref()).unwrap_or_else(|e| exit_with_error(e));
     if (file_name.ends_with(".properties") || file_name.starts_with(".env"))
         && !content_has_public_key_for_file(content, file_name)
     {
@@ -642,17 +778,21 @@ pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &
         );
         // 只去掉开头的空白，保留原有的行尾（CRLF）；没有末尾换行时补一个
         let body = content.trim_start();
+        let nl = line_ending_of(body);
         let newline = if body.is_empty() || body.ends_with('\n') {
             ""
         } else {
-            "\n"
+            nl
         };
-        let new_content = format!("{}\n{body}{newline}", header.trim());
-        write_env_file(&env_file, new_content).unwrap();
+        let header = with_line_ending(header.trim(), nl);
+        let new_content = format!("{header}{nl}{body}{newline}");
+        write_env_file(&env_file, new_content).or_exit(format!("failed to write {display}"));
     } else if content.ends_with("\n") {
-        write_env_file(&env_file, content).unwrap();
+        write_env_file(&env_file, content).or_exit(format!("failed to write {display}"));
     } else {
-        write_env_file(&env_file, format!("{content}\n")).unwrap();
+        let nl = line_ending_of(content);
+        write_env_file(&env_file, format!("{content}{nl}"))
+            .or_exit(format!("failed to write {display}"));
     }
 }
 
@@ -797,6 +937,58 @@ pub fn is_encrypted_value_text(value_text: &str) -> bool {
         .starts_with("encrypted:")
 }
 
+/// The line ending used by `content`: `\r\n` if its first line ends with it, otherwise `\n`.
+pub fn line_ending_of(content: &str) -> &'static str {
+    match content.find('\n') {
+        Some(pos) if content[..pos].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// `text` (generated with `\n`, e.g. a header) with its line endings converted to `nl`, so that
+/// lines added to a CRLF file are CRLF too (review §1.3).
+pub fn with_line_ending(text: &str, nl: &str) -> String {
+    if nl == "\n" {
+        text.to_string()
+    } else {
+        text.replace("\r\n", "\n").replace('\n', nl)
+    }
+}
+
+/// The lines of `content` with their line endings (`raw`) and without them (`lines`).
+pub fn split_lines(content: &str) -> (Vec<&str>, Vec<&str>) {
+    let raw: Vec<&str> = content.split_inclusive('\n').collect();
+    let lines = raw
+        .iter()
+        .map(|l| l.trim_end_matches(['\r', '\n']))
+        .collect();
+    (lines, raw)
+}
+
+/// The line ending of a raw line from [`split_lines`] (empty for a last line without one).
+pub fn ending_of(raw_line: &str) -> &str {
+    &raw_line[raw_line.trim_end_matches(['\r', '\n']).len()..]
+}
+
+/// Number of lines of the entry starting at `lines[start]`, at least 1 and never past the end.
+///
+/// Every assignment is skipped as a whole, not only the one of the key being looked for: a
+/// continuation line of another entry (`MSG="a` / `KEY=b"`) must never be taken for a definition
+/// of `KEY` (review §1.2).
+fn entry_span(env_file: &str, lines: &[&str], start: usize) -> usize {
+    let body = strip_embedded_pair_prefix(env_file, lines[start]);
+    let is_entry = if env_file.ends_with(".properties") {
+        // comments never continue, every other line may end with `\`
+        !(body.is_empty() || body.starts_with('#') || body.starts_with('!'))
+    } else {
+        split_assignment(env_file, body).is_some()
+    };
+    if !is_entry {
+        return 1;
+    }
+    entry_line_count(env_file, lines, start).clamp(1, lines.len() - start)
+}
+
 /// 删除 `content` 中所有定义了 `key` 的条目（包括多行值的续行），保留其余行的换行符。
 /// 没有找到 `key` 时返回 `None`。
 pub fn remove_key_entries(content: &str, env_file: &str, key: &str) -> Option<String> {
@@ -809,13 +1001,15 @@ pub fn remove_key_entries(content: &str, env_file: &str, key: &str) -> Option<St
     let mut removed = false;
     let mut i = 0;
     while i < lines.len() {
+        let count = entry_span(env_file, &lines, i);
         if line_defines_key(env_file, lines[i], key) {
-            i += entry_line_count(env_file, &lines, i);
             removed = true;
         } else {
-            new_content.push_str(raw_lines[i]);
-            i += 1;
+            raw_lines[i..i + count]
+                .iter()
+                .for_each(|l| new_content.push_str(l));
         }
+        i += count;
     }
     removed.then_some(new_content)
 }
@@ -838,17 +1032,18 @@ pub fn replace_key_entries(
     let mut replaced = false;
     let mut i = 0;
     while i < lines.len() {
+        let count = entry_span(env_file, &lines, i);
         if line_defines_key(env_file, lines[i], key) {
-            let count = entry_line_count(env_file, &lines, i).max(1);
-            let last = raw_lines[(i + count).min(lines.len()) - 1];
+            let last = raw_lines[i + count - 1];
             new_content.push_str(&make_pair(line_has_export_prefix(env_file, lines[i])));
             new_content.push_str(&last[last.trim_end_matches(['\r', '\n']).len()..]);
-            i += count;
             replaced = true;
         } else {
-            new_content.push_str(raw_lines[i]);
-            i += 1;
+            raw_lines[i..i + count]
+                .iter()
+                .for_each(|l| new_content.push_str(l));
         }
+        i += count;
     }
     replaced.then_some(new_content)
 }
@@ -888,7 +1083,7 @@ pub fn resign_env_file_if_signed(env_file: &str, original_content: &str) {
             let signed = if signed.ends_with('\n') {
                 signed
             } else {
-                format!("{signed}\n")
+                format!("{signed}{}", line_ending_of(&signed))
             };
             write_env_file(env_file, signed).map_err(|e| e.into())
         });
@@ -948,7 +1143,7 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
     public_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let public_key_short = public_key.chars().take(8).collect::<String>();
-    let file_name = env_file.as_ref().file_name().unwrap().to_str().unwrap();
+    let file_name = file_name_of(env_file.as_ref())?;
     // `.properties` files use `dotenv.public.key.x`, not `DOTENV_PUBLIC_KEY_X` (review §2.8)
     let env_pub_key_name = get_public_key_name_for_file(file_name);
     let header_text = construct_env_file_header(&env_pub_key_name, public_key, &None, &None);
@@ -961,7 +1156,7 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
         );
         return Ok(());
     } else {
-        let env_file_content = fs::read_to_string(&env_file).unwrap();
+        let env_file_content = fs::read_to_string(&env_file)?;
         // a key under the legacy name (`DOTENV_PUBLIC_KEY_DEV.LOCAL`) is updated and renamed in place
         let existing_key_name = public_key_names_for_file(file_name)
             .into_iter()
@@ -1047,12 +1242,7 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
     let keys_file_uuid = uuid::Uuid::now_v7().to_string();
     let private_key_value = &key_pair.private_key;
     let private_key_short = private_key_value.chars().take(6).collect::<String>();
-    let file_name = env_keys_file
-        .as_ref()
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let file_name = file_name_of(env_keys_file.as_ref())?;
     // file does not exist, and we create it
     if !env_keys_file.as_ref().exists() {
         let file_content = format!(
@@ -1087,7 +1277,7 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
             .unwrap_or_else(|| Path::new("."));
         append_to_ignores(keys_dir, file_name);
     } else {
-        let env_keys_content = fs::read_to_string(&env_keys_file).unwrap();
+        let env_keys_content = fs::read_to_string(&env_keys_file)?;
         let existing_private_key = get_key_value_in_content(&env_keys_content, private_key_name);
         // no key in the file, we add it
         if existing_private_key.is_none() {
@@ -1136,7 +1326,7 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
             }
             if let Some(parent_dir) = env_keys_file.as_ref().parent() {
                 if !parent_dir.exists() {
-                    fs::create_dir_all(parent_dir).unwrap();
+                    fs::create_dir_all(parent_dir)?;
                 }
             }
             write_private_file(&env_keys_file, new_content.as_bytes())?;
@@ -1184,6 +1374,10 @@ pub fn get_env_file_arg(command_matches: &ArgMatches, profile: &Option<String>) 
         .flatten();
     // specified .env file argument takes precedence
     if let Some(env_file) = env_file_arg {
+        // `-f ..` or `-f /` names no file: fail before any key or file gets created (review §2.1)
+        if let Err(e) = file_name_of(Path::new(env_file)) {
+            exit_with_error(e);
+        }
         return env_file.clone();
     }
     let dotenv_file = default_dotenv_file(profile);
@@ -1515,9 +1709,15 @@ pub(crate) mod test_support {
 
     /// The global store directory, if `DOTENVX_DIR` points somewhere other than the real
     /// `$HOME/.dotenvx`. Tests that write the global key store must skip otherwise
-    /// (see AGENTS.md: run them with `DOTENVX_DIR=$HOME/.dotenvx2`).
+    /// (see AGENTS.md: run them with `DOTENVX_DIR=$HOME/.dotenvx2`, or use `just test`).
+    ///
+    /// Under CI (`CI` set, as GitHub Actions does) a missing `DOTENVX_DIR` is an error
+    /// instead of a skip, so these tests can't be skipped silently (review §5.3).
     pub(crate) fn isolated_dotenvx_dir() -> Option<PathBuf> {
         let Some(dir) = std::env::var_os("DOTENVX_DIR").map(PathBuf::from) else {
+            if running_in_ci() {
+                panic!("DOTENVX_DIR must be set in CI, otherwise the key store tests are skipped");
+            }
             eprintln!("skip: DOTENVX_DIR not set");
             return None;
         };
@@ -1534,11 +1734,46 @@ pub(crate) mod test_support {
         }
         Some(dir)
     }
+
+    /// `CI` is set to a non-empty value other than `false`/`0`.
+    fn running_in_ci() -> bool {
+        std::env::var("CI").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_read_dotenv_file_returns_parse_error() {
+        // review §2.9: the first bad line is an error, its text (maybe a secret) is not shown
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        let cases = [
+            (
+                "A=1\nB=\"secret\nC=3\n",
+                "the entry of `B` has an unclosed quote",
+            ),
+            (
+                "A=1\nB=x secret\nC=3\n",
+                "the entry after `A` is not a valid line",
+            ),
+            ("B=x secret\n", "the first entry is not a valid line"),
+        ];
+        for (content, expected) in cases {
+            fs::write(&file, content).unwrap();
+            let err = read_dotenv_file(&file).unwrap_err().to_string();
+            assert!(
+                err.contains("failed to parse") && err.contains(expected),
+                "{err}"
+            );
+            assert!(!err.contains("secret"), "{err}");
+        }
+        fs::write(&file, "A=1\n# comment\nB=\"two\nlines\"\n").unwrap();
+        let entries = read_dotenv_file(&file).unwrap();
+        assert_eq!(entries.get("B").map(String::as_str), Some("two\nlines"));
+    }
 
     #[test]
     fn test_read_properties_lone_double_quote() {
@@ -1631,10 +1866,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let kp = EcKeyPair::generate();
         let other = EcKeyPair::generate();
-        // a profile name unique to this test, so the env var doesn't leak into other tests
+        // a profile name unique to this test, so no real variable or .env.{profile} file can interfere
         let profile = format!("t{}", uuid::Uuid::now_v7().simple());
         let profile_name = Some(profile.clone());
         let key_name = get_private_key_name(&profile_name);
+        let pk_name = get_public_key_name(&profile_name);
+        // the environment is injected, never set with `env::set_var` (review §5.3)
+        let env_of = |vars: Vec<(String, String)>| {
+            move |name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        };
+        let no_env = env_of(vec![]);
         let env_file = dir.join(format!(".env.{profile}"));
         fs::write(&env_file, "A=1\n").unwrap();
         fs::write(
@@ -1643,44 +1884,59 @@ mod tests {
         )
         .unwrap();
         let env_file = env_file.to_str().unwrap();
+        let find = |public_key: &str, env_lookup: EnvLookup| {
+            get_private_key_for_public_key_with_env(
+                public_key,
+                &profile_name,
+                Some(env_file),
+                env_lookup,
+            )
+        };
         // .env.keys holds a mismatched key: rejected
-        assert!(
-            get_private_key_for_public_key(&kp.get_pk_hex(), &profile_name, Some(env_file))
-                .is_err()
-        );
+        assert!(find(&kp.get_pk_hex(), &no_env).is_err());
         // a mismatched env var is skipped as well, the matching .env.keys entry is used
-        unsafe { env::set_var(&key_name, other.get_sk_hex()) };
+        let other_in_env = env_of(vec![(key_name.clone(), other.get_sk_hex())]);
         fs::write(
             dir.join(KEYS_FILE_NAME),
             format!("{key_name}={}\n", kp.get_sk_hex()),
         )
         .unwrap();
         assert_eq!(
-            get_private_key_for_public_key(&kp.get_pk_hex(), &profile_name, Some(env_file))
-                .unwrap(),
+            find(&kp.get_pk_hex(), &other_in_env).unwrap(),
             kp.get_sk_hex()
         );
         // the environment variable comes first when both match
         assert_eq!(
-            get_private_key_for_public_key(&other.get_pk_hex(), &profile_name, Some(env_file))
-                .unwrap(),
+            find(&other.get_pk_hex(), &other_in_env).unwrap(),
+            other.get_sk_hex()
+        );
+        // a mismatched DOTENV_PRIVATE_KEY (the last resort for profiles) is skipped too
+        let fallback = env_of(vec![("DOTENV_PRIVATE_KEY".to_owned(), other.get_sk_hex())]);
+        assert_eq!(find(&kp.get_pk_hex(), &fallback).unwrap(), kp.get_sk_hex());
+        // ... and used when it matches
+        assert_eq!(
+            find(&other.get_pk_hex(), &fallback).unwrap(),
             other.get_sk_hex()
         );
         // unverified lookup: environment variable first, same order as the verified lookup
         assert_eq!(
-            lookup_private_key(&profile_name).unwrap(),
+            lookup_private_key(&profile_name, &other_in_env).unwrap(),
             Some(other.get_sk_hex())
         );
         // a declared public key makes get_private_key verify: the env var doesn't match it
-        let pk_name = get_public_key_name(&profile_name);
-        unsafe { env::set_var(&pk_name, kp.get_pk_hex()) };
-        assert!(get_private_key(&profile_name).is_err());
-        unsafe { env::set_var(&key_name, kp.get_sk_hex()) };
-        assert_eq!(get_private_key(&profile_name).unwrap(), kp.get_sk_hex());
-        unsafe {
-            env::remove_var(&key_name);
-            env::remove_var(&pk_name);
-        }
+        let declared_mismatch = env_of(vec![
+            (pk_name.clone(), kp.get_pk_hex()),
+            (key_name.clone(), other.get_sk_hex()),
+        ]);
+        assert!(get_private_key_with_env(&profile_name, &declared_mismatch).is_err());
+        let declared_match = env_of(vec![
+            (pk_name.clone(), kp.get_pk_hex()),
+            (key_name.clone(), kp.get_sk_hex()),
+        ]);
+        assert_eq!(
+            get_private_key_with_env(&profile_name, &declared_match).unwrap(),
+            kp.get_sk_hex()
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
