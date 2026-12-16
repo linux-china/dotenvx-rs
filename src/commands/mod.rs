@@ -2477,7 +2477,7 @@ mod tests {
     #[test]
     #[ignore = "depends on the global key store of this machine"]
     fn test_find_private_key_from_home() {
-        let public_key = "028d59ff8bc98e7bfb7d7a0a6f511a653907cd3135db9ead01f293bcb7beb3ecd3";
+        let public_key = "02b4972559803fa3c2464e93858f80c3a4c86f046f725329f8975e007b393dc4f0";
         let private_key = find_private_key_from_home(public_key).unwrap();
         assert_eq!(
             EcKeyPair::from_secret_key(&private_key)
