@@ -44,24 +44,30 @@ pub fn get_profile_name_from_env() -> Option<String> {
     None
 }
 
+/// File names that start with `.env.` but are not env files of a profile (review §3.5).
+const NON_PROFILE_ENV_FILES: [&str; 3] = ["keys", "example", "vault"];
+
+/// Profile of an env file from its name: `.env.{profile}` or `application-{profile}.properties`.
+///
+/// `.env`, `application.properties`, other `*.properties` files (`my-app.properties`) and the
+/// non-profile files `.env.keys`, `.env.example` and `.env.vault` give `None`.
 pub fn get_profile_name_from_file(env_file: &str) -> Option<String> {
-    let mut env_file_name = env_file;
-    if env_file.contains("/") {
-        env_file_name = env_file_name.rsplit('/').next().unwrap_or(env_file_name);
-    } else if env_file.contains('\\') {
-        env_file_name = env_file_name.rsplit('\\').next().unwrap_or(env_file_name);
+    let env_file_name = env_file.rsplit(['/', '\\']).next().unwrap_or(env_file);
+    let profile_name = if let Some(profile_name) = env_file_name.strip_prefix(".env.") {
+        if NON_PROFILE_ENV_FILES.contains(&profile_name) {
+            return None;
+        }
+        profile_name
+    } else {
+        env_file_name
+            .strip_prefix("application-")?
+            .strip_suffix(".properties")?
+    };
+    if profile_name.is_empty() {
+        None
+    } else {
+        Some(profile_name.to_string())
     }
-    if env_file_name.starts_with(".env.") {
-        let profile_name = env_file_name.replace(".env.", "");
-        return Some(profile_name);
-    } else if env_file_name.ends_with(".properties") && env_file_name.contains('-') {
-        return env_file_name
-            .replace(".properties", "")
-            .rsplit('-')
-            .next()
-            .map(|x| x.to_string());
-    }
-    None
 }
 
 pub fn find_dotenv_keys_file() -> Option<PathBuf> {

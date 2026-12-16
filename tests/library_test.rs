@@ -187,6 +187,37 @@ fn profile_name_from_file_name() {
 }
 
 #[test]
+fn profile_name_from_file_name_edge_cases() {
+    // only application-{profile}.properties carries a profile (review §3.5)
+    assert_eq!(get_profile_name_from_file("my-app.properties"), None);
+    assert_eq!(get_profile_name_from_file("spring-boot-demo.properties"), None);
+    assert_eq!(get_profile_name_from_file("application-.properties"), None);
+    assert_eq!(
+        get_profile_name_from_file("application-dev-us.properties").as_deref(),
+        Some("dev-us")
+    );
+    // non-profile files next to the env files
+    assert_eq!(get_profile_name_from_file(".env.keys"), None);
+    assert_eq!(get_profile_name_from_file("sub/.env.example"), None);
+    assert_eq!(get_profile_name_from_file(".env.vault"), None);
+    assert_eq!(get_profile_name_from_file(".env."), None);
+    // only the leading ".env." is removed
+    assert_eq!(
+        get_profile_name_from_file(".env.prod.env.local").as_deref(),
+        Some("prod.env.local")
+    );
+    assert_eq!(
+        get_profile_name_from_file(".env.dev.local").as_deref(),
+        Some("dev.local")
+    );
+    // mixed separators
+    assert_eq!(
+        get_profile_name_from_file(r"C:\work/config\.env.prod").as_deref(),
+        Some("prod")
+    );
+}
+
+#[test]
 fn find_env_file_path_searches_parent_directories() {
     let dir = tempfile::tempdir().unwrap();
     let nested = dir.path().join("a/b/c");
