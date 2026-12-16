@@ -554,12 +554,24 @@ fn get_empty_value_and_missing_key_in_every_format() {
     assert_eq!(sb.ok(&["get", "EMPTY"]).trim(), r#"EMPTY="""#);
     let json = sb.ok(&["get", "EMPTY", "--format", "json"]);
     assert!(json.contains("EMPTY") && json.contains(r#""""#), "{json}");
-    assert_eq!(sb.ok(&["get", "EMPTY", "--format", "shell"]).trim(), "export EMPTY=''");
+    assert_eq!(
+        sb.ok(&["get", "EMPTY", "--format", "shell"]).trim(),
+        "export EMPTY=''"
+    );
     for format in ["text", "json", "shell", "csv", "raw"] {
         let output = sb.run(&["get", "NOPE", "--format", format]);
-        assert_eq!(output.status.code(), Some(1), "{format}: {}", stdout(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{format}: {}",
+            stdout(&output)
+        );
         assert!(stdout(&output).is_empty(), "{format}: {}", stdout(&output));
-        assert!(stderr(&output).contains("not found"), "{format}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("not found"),
+            "{format}: {}",
+            stderr(&output)
+        );
     }
 }
 
@@ -1232,7 +1244,11 @@ fn get_key_from_remote_env_file() {
     // no matching private key: error, never the ciphertext
     let output = sb.run(&["get", "API_TOKEN", "-f", &url]);
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
-    assert!(!stdout(&output).contains("encrypted:"), "{}", stdout(&output));
+    assert!(
+        !stdout(&output).contains("encrypted:"),
+        "{}",
+        stdout(&output)
+    );
     assert!(!stderr(&output).contains("panicked"), "{}", stderr(&output));
 }
 
@@ -1409,6 +1425,34 @@ fn run_injects_decrypted_variables_into_child_process() {
     // `$VAR` arguments are expanded with the injected variables
     let out = sb.ok(&["run", "--", "printf", "%s", "$API_TOKEN"]);
     assert_eq!(out, "s3cr3t");
+}
+
+#[test]
+fn run_expands_references_to_encrypted_values_with_plaintext() {
+    // review §1.1: `${SECRET}` used to be expanded before decryption, i.e. to the ciphertext
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    sb.ok(&["set", "DB_PASSWORD", "hunter2"]);
+    assert!(
+        raw_value(&sb.read(".env"), "DB_PASSWORD")
+            .unwrap()
+            .starts_with("encrypted:")
+    );
+    sb.write(
+        ".env",
+        &format!(
+            "{}DATABASE_URL=postgres://u:${{DB_PASSWORD}}@host/db\nQUOTED=\"[${{DB_PASSWORD}}]\"\nLITERAL='${{DB_PASSWORD}}'\n",
+            sb.read(".env")
+        ),
+    );
+    let out = sb.ok(&[
+        "run",
+        "--",
+        "sh",
+        "-c",
+        r#"printf '%s|%s|%s' "$DATABASE_URL" "$QUOTED" "$LITERAL""#,
+    ]);
+    assert_eq!(out, "postgres://u:hunter2@host/db|[hunter2]|${DB_PASSWORD}");
 }
 
 #[test]
@@ -2873,7 +2917,6 @@ fn rotate_properties_with_duplicated_keys() {
     assert!(out.contains("db.password=one"), "{out}");
     assert!(out.contains("db.password=two"), "{out}");
 }
-
 
 /// Run with a timeout: `None` if the command was still running after `secs` (it is killed).
 fn run_with_timeout(sb: &Sandbox, args: &[&str], secs: u64) -> Option<Output> {

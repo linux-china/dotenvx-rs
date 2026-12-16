@@ -4,8 +4,10 @@
 //! Commands that read a file to rewrite it (`encrypt`, `decrypt`, `sync`, `rotate`, `get`, ...)
 //! must use this parser: with dotenvy's substitution a value such as `pa$$word` or `$HOME/bin`
 //! would be changed before it is encrypted, and the original could never be recovered
-//! (review §1.1). Variable expansion is only applied when loading (`run` / the library).
+//! (review §1.1). Variable expansion is only applied when loading (`run` / the library), with
+//! [`parse_expanded`]: encrypted values are decrypted first, so references expand to plaintext.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -155,6 +157,14 @@ impl<B: BufRead> Iterator for QuotedLines<B> {
 }
 
 fn parse_line(original_line: &str) -> Result<Option<(String, String)>> {
+    parse_line_with(original_line, parse_value)
+}
+
+/// `parse_line` with the value parsed by `parse_value`
+fn parse_line_with(
+    original_line: &str,
+    parse_value: impl FnOnce(&str) -> Result<String>,
+) -> Result<Option<(String, String)>> {
     let err = |pos: usize| Error::LineParse(original_line.into(), pos);
     let mut line = original_line.trim_end();
     let mut pos = 0usize;
@@ -207,6 +217,154 @@ fn parse_line(original_line: &str) -> Result<Option<(String, String)>> {
         return Ok(Some((key, String::new())));
     }
     Ok(Some((key, parse_value(line)?)))
+}
+
+/// Parse the entries of `reader` like [`dotenvy`] 0.15 when loading: `$VAR` / `${VAR}` are
+/// substituted, with dotenvy's rules (the process environment through `env_lookup` first, then
+/// the entries above in the file; single quotes and `\$` keep a `$` literal).
+///
+/// The raw value of every entry (as [`from_read_iter`] gives it) is first passed to `literal`:
+/// when it returns `Some(value)`, that value is the entry's value as is, without substitution, and
+/// later references to the key see it. This is how encrypted values are decrypted *before* they
+/// are referenced, so `URL=https://u:${SECRET}@host` gets the plaintext of `SECRET`, never its
+/// ciphertext (review §1.1).
+pub fn parse_expanded<R: Read>(
+    mut reader: R,
+    env_lookup: impl Fn(&str) -> Option<String>,
+    mut literal: impl FnMut(&str, &str) -> Result<Option<String>>,
+) -> Result<Vec<(String, String)>> {
+    let mut content = String::new();
+    reader.read_to_string(&mut content).map_err(Error::Io)?;
+    // dotenvy skips a UTF-8 BOM at the start
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let mut substitution_data: HashMap<String, String> = HashMap::new();
+    let mut items = Vec::new();
+    let lines = QuotedLines {
+        buf: BufReader::new(content.as_bytes()),
+    };
+    for line in lines {
+        let line = line?;
+        let Some((key, raw_value)) = parse_line(&line)? else {
+            continue;
+        };
+        let value = match literal(&key, &raw_value)? {
+            Some(value) => value,
+            None => {
+                let resolve = |name: &str| {
+                    env_lookup(name)
+                        .or_else(|| substitution_data.get(name).cloned())
+                        .unwrap_or_default()
+                };
+                parse_line_with(&line, |input| parse_value_substituted(input, &resolve))?
+                    .map(|(_, value)| value)
+                    .unwrap_or_default()
+            }
+        };
+        substitution_data.insert(key.clone(), value.clone());
+        items.push((key, value));
+    }
+    Ok(items)
+}
+
+#[derive(PartialEq, Eq)]
+enum SubstitutionMode {
+    None,
+    Block,
+    EscapedBlock,
+}
+
+/// dotenvy 0.15's `parse_value`, with substitution: `resolve` gives the value of a name.
+/// Kept as is, quirks included (`$NAME` takes alphanumeric characters only, `_` ends it).
+fn parse_value_substituted(input: &str, resolve: &dyn Fn(&str) -> String) -> Result<String> {
+    let mut strong_quote = false; // '
+    let mut weak_quote = false; // "
+    let mut escaped = false;
+    let mut expecting_end = false;
+    let mut output = String::new();
+    let mut substitution_mode = SubstitutionMode::None;
+    let mut substitution_name = String::new();
+
+    for (index, c) in input.chars().enumerate() {
+        if expecting_end {
+            if c == ' ' || c == '\t' {
+                continue;
+            } else if c == '#' {
+                break;
+            } else {
+                return Err(Error::LineParse(input.to_owned(), index));
+            }
+        } else if escaped {
+            match c {
+                '\\' | '\'' | '"' | '$' | ' ' => output.push(c),
+                'n' => output.push('\n'),
+                _ => return Err(Error::LineParse(input.to_owned(), index)),
+            }
+            escaped = false;
+        } else if strong_quote {
+            if c == '\'' {
+                strong_quote = false;
+            } else {
+                output.push(c);
+            }
+        } else if substitution_mode != SubstitutionMode::None {
+            if c.is_alphanumeric() {
+                substitution_name.push(c);
+            } else {
+                match substitution_mode {
+                    SubstitutionMode::None => unreachable!(),
+                    SubstitutionMode::Block => {
+                        if c == '{' && substitution_name.is_empty() {
+                            substitution_mode = SubstitutionMode::EscapedBlock;
+                        } else {
+                            output.push_str(&resolve(&std::mem::take(&mut substitution_name)));
+                            if c == '$' {
+                                substitution_mode = SubstitutionMode::Block;
+                            } else {
+                                substitution_mode = SubstitutionMode::None;
+                                output.push(c);
+                            }
+                        }
+                    }
+                    SubstitutionMode::EscapedBlock => {
+                        if c == '}' {
+                            substitution_mode = SubstitutionMode::None;
+                            output.push_str(&resolve(&std::mem::take(&mut substitution_name)));
+                        } else {
+                            substitution_name.push(c);
+                        }
+                    }
+                }
+            }
+        } else if c == '$' {
+            substitution_mode = SubstitutionMode::Block;
+        } else if weak_quote {
+            if c == '"' {
+                weak_quote = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else {
+                output.push(c);
+            }
+        } else if c == '\'' {
+            strong_quote = true;
+        } else if c == '"' {
+            weak_quote = true;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == ' ' || c == '\t' {
+            expecting_end = true;
+        } else {
+            output.push(c);
+        }
+    }
+
+    if substitution_mode == SubstitutionMode::EscapedBlock || strong_quote || weak_quote {
+        let len = input.len();
+        Err(Error::LineParse(input.to_owned(), len.saturating_sub(1)))
+    } else {
+        output.push_str(&resolve(&substitution_name));
+        Ok(output)
+    }
 }
 
 /// dotenvy's value rules (quotes, `\` escapes, trailing ` #comment`), minus `$` substitution.

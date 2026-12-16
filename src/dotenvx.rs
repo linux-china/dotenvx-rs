@@ -3,6 +3,7 @@ use base64ct::{Base64, Encoding};
 use env::set_var;
 use std::collections::HashMap;
 use std::env;
+use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -84,17 +85,78 @@ pub fn from_path_override<P: AsRef<Path>>(env_file: P) -> dotenvy::Result<()> {
     from_path_with_dotenvx(&env_file, true)
 }
 
+/// Decrypted entries of `env_file`, without touching the process environment.
+///
+/// `$VAR` / `${VAR}` are expanded like dotenvy does, and a reference to an encrypted value
+/// expands to its plaintext (review §1.1).
 pub fn from_path_iter<P: AsRef<Path>>(env_file: P) -> dotenvy::Result<Vec<(String, String)>> {
-    let profile_name = profile_name_of_path(env_file.as_ref());
-    let public_key = get_public_key(&env_file);
-    let private_key = private_key_for_file(&public_key, &profile_name, env_file.as_ref());
-    let mut items: Vec<(String, String)> = vec![];
-    for x in dotenvy::from_path_iter(env_file)? {
-        let (key, value) = x?;
-        let plain_value = check_and_decrypt(&private_key, &public_key, value)?;
-        items.push((key, plain_value));
-    }
-    Ok(items)
+    load_file_entries(env_file.as_ref())
+}
+
+/// Decrypted entries of the file at `env_file`, see [`decrypt_entries`]. The keys are looked up
+/// for this file: its public key, its profile and the `.env.keys` next to (or above) it.
+fn load_file_entries(env_file: &Path) -> dotenvy::Result<Vec<(String, String)>> {
+    let content = read_content(File::open(env_file).map_err(dotenvy::Error::Io)?)?;
+    let public_key = get_public_key_from_content(&content);
+    decrypt_entries(
+        &content,
+        &public_key,
+        |name| env::var(name).ok(),
+        || {
+            let profile_name = profile_name_of_path(env_file);
+            private_key_for_file(&public_key, &profile_name, env_file)
+        },
+    )
+}
+
+/// The content of a dotenv file, without a leading UTF-8 BOM (dotenvy skips it too)
+fn read_content<R: Read>(mut reader: R) -> dotenvy::Result<String> {
+    let mut content = String::new();
+    reader
+        .read_to_string(&mut content)
+        .map_err(dotenvy::Error::Io)?;
+    Ok(match content.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_owned(),
+        None => content,
+    })
+}
+
+/// Parse `content` and decrypt its encrypted values, then expand `$VAR` / `${VAR}` with
+/// dotenvy's rules (the environment through `env_lookup` first, then the entries above).
+///
+/// Values are decrypted **before** they are referenced, so `URL=https://u:${SECRET}@host`
+/// gets the plaintext of an encrypted `SECRET`, never `encrypted:...` (review §1.1).
+/// A decrypted value is used as is: its own `$` are not expanded (see review §2.2).
+///
+/// `private_key` is only called when there is an encrypted value: a plain file needs no key
+/// (review §1.4, #12), and it is called at most once.
+fn decrypt_entries(
+    content: &str,
+    public_key: &Option<String>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+    private_key: impl FnOnce() -> Result<String, String>,
+) -> dotenvy::Result<Vec<(String, String)>> {
+    let mut find_private_key = Some(private_key);
+    let mut private_key: Option<Result<String, String>> = None;
+    crate::raw_env::parse_expanded(content.as_bytes(), env_lookup, |_, raw_value| {
+        if !raw_value.starts_with("encrypted:") {
+            return Ok(None);
+        }
+        let private_key = private_key.get_or_insert_with(|| match find_private_key.take() {
+            Some(find) => find(),
+            None => Err("private key not found".to_owned()),
+        });
+        check_and_decrypt(private_key, public_key, raw_value.to_owned()).map(Some)
+    })
+}
+
+/// The public key declared in `content`, from the raw entries (a public key has no `$`)
+fn get_public_key_from_content(content: &str) -> Option<String> {
+    // stop at the first error: the error itself is reported by the full parse
+    let entries = crate::raw_env::from_read_iter(content.as_bytes())
+        .map_while(Result::ok)
+        .collect::<Vec<_>>();
+    get_public_key_from_entries(&entries)
 }
 
 /// Load/decrypt `filename` into the process environment and return its path.
@@ -128,17 +190,16 @@ pub fn from_filename_override<P: AsRef<Path>>(filename: P) -> dotenvy::Result<Pa
     Ok(path)
 }
 
+/// Decrypted entries of `filename`, searched from the current directory up to the root
+/// directory like `dotenvy::from_filename_iter`; the keys are looked up for the file found.
 pub fn from_filename_iter<P: AsRef<Path>>(filename: P) -> dotenvy::Result<Vec<(String, String)>> {
-    let mut items: Vec<(String, String)> = vec![];
-    let profile_name = profile_name_of_path(filename.as_ref());
-    let public_key = get_public_key(&filename);
-    let private_key = private_key_for_file(&public_key, &profile_name, filename.as_ref());
-    for x in dotenvy::from_filename_iter(filename)? {
-        let (key, value) = x?;
-        let plain_value = check_and_decrypt(&private_key, &public_key, value)?;
-        items.push((key, plain_value));
-    }
-    Ok(items)
+    let dir = env::current_dir().map_err(dotenvy::Error::Io)?;
+    let path = filename
+        .as_ref()
+        .to_str()
+        .and_then(|name| find_env_file_path(&dir, name))
+        .ok_or_else(|| dotenvy::Error::Io(io::Error::from(ErrorKind::NotFound)))?;
+    load_file_entries(&path)
 }
 
 pub fn from_read<R: Read>(reader: R) -> dotenvy::Result<()> {
@@ -154,62 +215,31 @@ fn from_read_iter_with_env<R: Read>(
     reader: R,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> dotenvy::Result<Vec<(String, String)>> {
-    let mut items: Vec<(String, String)> = vec![];
-    let entries = dotenvy::from_read_iter(reader).collect::<dotenvy::Result<Vec<_>>>()?;
-    let public_key = get_public_key_from_entries(&entries);
-    let profile_name = crate::common::profile_name_from_env_lookup(&env_lookup);
-    let private_key = crate::common::find_private_key_with_env(
-        public_key.as_deref(),
-        &profile_name,
-        None,
-        &env_lookup,
-    );
-    for (key, value) in entries {
-        let plain_value = check_and_decrypt(&private_key, &public_key, value)?;
-        items.push((key, plain_value));
-    }
-    Ok(items)
+    let content = read_content(reader)?;
+    let public_key = get_public_key_from_content(&content);
+    decrypt_entries(&content, &public_key, &env_lookup, || {
+        let profile_name = crate::common::profile_name_from_env_lookup(&env_lookup);
+        crate::common::find_private_key_with_env(
+            public_key.as_deref(),
+            &profile_name,
+            None,
+            &env_lookup,
+        )
+    })
 }
 
 fn from_path_with_dotenvx<P: AsRef<Path>>(env_file: P, is_override: bool) -> dotenvy::Result<()> {
     // a missing file is `Io(NotFound)`, like `dotenvy::from_path` (review §2.12);
-    // `from_path_iter`, not `from_filename_iter`: a relative path must not be searched in parent directories
-    // parse everything first: the private key is only needed when a value is encrypted, an
-    // `encrypted:` text in a comment or inside a plain value must not require one (review §1.4)
-    let entries = dotenvy::from_path_iter(&env_file)?.collect::<dotenvy::Result<Vec<_>>>()?;
-    let items = if entries
-        .iter()
-        .any(|(_, value)| value.starts_with("encrypted:"))
-    {
-        let public_key = get_public_key(&env_file);
-        let profile_name = profile_name_of_path(env_file.as_ref());
-        let private_key = Ok(
-            private_key_for_file(&public_key, &profile_name, env_file.as_ref())
-                .map_err(private_key_not_found)?,
-        );
-        // decrypt everything before touching the environment:
-        // a failure must not leave it half loaded, like `from_read` (review §2.6)
-        let mut items = Vec::with_capacity(entries.len());
-        for (key, value) in entries {
-            items.push((key, check_and_decrypt(&private_key, &public_key, value)?));
-        }
-        items
-    } else {
-        entries
-    };
+    // the path is used as is: a relative path must not be searched in parent directories.
+    // The private key is only needed when a value is encrypted, an `encrypted:` text in a
+    // comment or inside a plain value must not require one (review §1.4).
+    // Everything is decrypted before touching the environment: a failure must not leave it
+    // half loaded, like `from_read` (review §2.6)
+    let items = load_file_entries(env_file.as_ref())?;
     for (key, value) in items {
         set_env_var(&key, value, is_override);
     }
     Ok(())
-}
-
-fn get_public_key<P: AsRef<Path>>(env_file: P) -> Option<String> {
-    // stop at the first error: reading a directory yields `Err` forever, `find` would never return
-    let entries = dotenvy::from_path_iter(env_file)
-        .ok()?
-        .map_while(Result::ok)
-        .collect::<Vec<_>>();
-    get_public_key_from_entries(&entries)
 }
 
 fn get_public_key_from_entries(entries: &[(String, String)]) -> Option<String> {
@@ -220,22 +250,16 @@ fn get_public_key_from_entries(entries: &[(String, String)]) -> Option<String> {
 }
 
 fn from_read_with_dotenvx<R: Read>(reader: R) -> dotenvy::Result<()> {
-    let entries = dotenvy::from_read_iter(reader).collect::<dotenvy::Result<Vec<_>>>()?;
-    let public_key = get_public_key_from_entries(&entries);
-    // only look up the private key when there is something to decrypt, like `from_path` (review #12)
-    let private_key = if entries
-        .iter()
-        .any(|(_, value)| value.starts_with("encrypted:"))
-    {
-        get_private_key(&public_key, &get_profile_name_from_env()).map_err(|e| e.to_string())
-    } else {
-        Err("no encrypted value".to_owned())
-    };
+    let content = read_content(reader)?;
+    let public_key = get_public_key_from_content(&content);
+    // only look up the private key when there is something to decrypt, like `from_path` (review #12);
     // decrypt everything before touching the environment: a failure must not leave it half loaded
-    let mut items = Vec::with_capacity(entries.len());
-    for (key, value) in entries {
-        items.push((key, check_and_decrypt(&private_key, &public_key, value)?));
-    }
+    let items = decrypt_entries(
+        &content,
+        &public_key,
+        |name| env::var(name).ok(),
+        || get_private_key(&public_key, &get_profile_name_from_env()).map_err(|e| e.to_string()),
+    )?;
     for (key, value) in items {
         set_env_var(&key, value, true);
     }
@@ -515,6 +539,96 @@ mod tests {
         let items: HashMap<String, String> = items.unwrap().into_iter().collect();
         assert_eq!(items.get("HELLO").map(String::as_str), Some("World"));
         assert_eq!(items.get("PLAIN").map(String::as_str), Some("text"));
+    }
+
+    /// review §1.1: a reference to an encrypted value expands to its plaintext, with dotenvy's
+    /// substitution rules for everything else
+    #[test]
+    fn test_references_to_encrypted_values_expand_to_plaintext() {
+        let (sk, pk) = ecies::utils::generate_keypair();
+        let sk_hex = hex::encode(sk.serialize());
+        let pk_hex = hex::encode(pk.serialize_compressed());
+        let secret = encrypt_dotenvx_item(&pk_hex, "hunter2").unwrap();
+        let dollar = encrypt_dotenvx_item(&pk_hex, "pa$$word").unwrap();
+        let content = format!(
+            "DOTENV_PUBLIC_KEY={pk_hex}\nSECRET=\"{secret}\"\nURL=https://u:${{SECRET}}@host\n\
+             BARE=$SECRET/x\nQUOTED=\"[${{SECRET}}]\"\nSINGLE='${{SECRET}}'\nESCAPED=\\$SECRET\n\
+             DOLLAR={dollar}\nUSES_DOLLAR=${{DOLLAR}}\nFROM_ENV=${{SOME_ENV}}-$MISSING-\n"
+        );
+        let env = |name: &str| match name {
+            "DOTENV_PRIVATE_KEY" => Some(sk_hex.clone()),
+            "SOME_ENV" => Some("env".to_owned()),
+            _ => None,
+        };
+        let items: HashMap<String, String> =
+            from_read_iter_with_env(Cursor::new(content.as_bytes()), env)
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(items["SECRET"], "hunter2");
+        assert_eq!(items["URL"], "https://u:hunter2@host");
+        assert_eq!(items["BARE"], "hunter2/x");
+        assert_eq!(items["QUOTED"], "[hunter2]");
+        assert_eq!(items["SINGLE"], "${SECRET}");
+        assert_eq!(items["ESCAPED"], "$SECRET");
+        // a decrypted value is used verbatim, also when it is referenced
+        assert_eq!(items["DOLLAR"], "pa$$word");
+        assert_eq!(items["USES_DOLLAR"], "pa$$word");
+        assert_eq!(items["FROM_ENV"], "env--");
+        assert!(items.values().all(|value| !value.contains("encrypted:")));
+    }
+
+    #[test]
+    fn test_from_path_iter_expands_references_to_encrypted_values() {
+        // the private key comes from the `.env.keys` next to the file
+        let (sk, pk) = ecies::utils::generate_keypair();
+        let sk_hex = hex::encode(sk.serialize());
+        let pk_hex = hex::encode(pk.serialize_compressed());
+        let profile = format!("t{}", uuid::Uuid::now_v7().simple());
+        let key_name = crate::common::get_private_key_name(&Some(profile.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join(format!(".env.{profile}"));
+        let secret = encrypt_dotenvx_item(&pk_hex, "hunter2").unwrap();
+        fs::write(
+            &env_file,
+            format!(
+                "DOTENV_PUBLIC_KEY_{}={pk_hex}\nSECRET={secret}\nURL=postgres://u:${{SECRET}}@host\n",
+                profile.to_uppercase()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".env.keys"),
+            format!("{key_name}={sk_hex}\n"),
+        )
+        .unwrap();
+        let items: HashMap<String, String> =
+            from_path_iter(&env_file).unwrap().into_iter().collect();
+        assert_eq!(items["URL"], "postgres://u:hunter2@host");
+    }
+
+    #[test]
+    fn test_plain_values_expand_like_dotenvy() {
+        // the loader keeps dotenvy's substitution rules for plain values
+        let key = format!(
+            "DOTENVX_SUBST_{}",
+            uuid::Uuid::now_v7().simple().to_string().to_uppercase()
+        );
+        let content = format!(
+            "A=1\nB=$A$A\nC=\"${{A}}x\"\nD='$A'\nE=\\$A\nF=$A_B\nG=${{{key}}}\nH=$\nexport I=${{B}} # c\nJ=\nK=${{J}}k\n"
+        );
+        let expected: Vec<(String, String)> = dotenvy::from_read_iter(content.as_bytes())
+            .collect::<dotenvy::Result<_>>()
+            .unwrap();
+        let actual = from_read_iter_with_env(Cursor::new(content.as_bytes()), |_| None).unwrap();
+        assert_eq!(actual, expected);
+        // a leading BOM is skipped, like `dotenvy::from_path` does when loading
+        let with_bom = format!("\u{feff}{content}");
+        let actual = from_read_iter_with_env(Cursor::new(with_bom.as_bytes()), |_| None).unwrap();
+        assert_eq!(actual, expected);
+        // an unclosed `${` is an error, like dotenvy
+        assert!(from_read_iter(Cursor::new("A=${B\n".as_bytes())).is_err());
+        assert!(dotenvy::from_read_iter("A=${B\n".as_bytes()).any(|r| r.is_err()));
     }
 
     #[test]
