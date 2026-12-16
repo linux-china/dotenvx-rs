@@ -60,15 +60,15 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
             } else {
                 HashMap::new()
             };
-            entries
-                .get(&key_name)
-                .map(decrypt_value)
-                .unwrap_or_default()
+            // a missing key is an error in every format, an empty value is not (review §2.10)
+            match entries.get(&key_name) {
+                Some(value) => decrypt_value(value),
+                None => {
+                    eprintln!("Key '{key_name}' not found in {env_file}");
+                    std::process::exit(1);
+                }
+            }
         };
-        if format == "text" && plain_value.is_empty() {
-            eprintln!("Key '{key_name}' not found in {env_file}");
-            std::process::exit(1);
-        }
 
         if !is_env_override && let Ok(env_plain_value) = std::env::var(key_name.clone()) {
             decrypted_entries.insert(key_name.clone(), env_plain_value.clone());

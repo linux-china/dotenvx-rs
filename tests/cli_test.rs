@@ -455,6 +455,23 @@ fn get_missing_key_fails() {
 }
 
 #[test]
+fn get_empty_value_and_missing_key_in_every_format() {
+    // review §2.10: an empty value is a value, a missing key is an error whatever the format
+    let sb = Sandbox::new();
+    sb.write(".env", "EMPTY=\n");
+    assert_eq!(sb.ok(&["get", "EMPTY"]).trim(), r#"EMPTY="""#);
+    let json = sb.ok(&["get", "EMPTY", "--format", "json"]);
+    assert!(json.contains("EMPTY") && json.contains(r#""""#), "{json}");
+    assert_eq!(sb.ok(&["get", "EMPTY", "--format", "shell"]).trim(), "export EMPTY=''");
+    for format in ["text", "json", "shell", "csv", "raw"] {
+        let output = sb.run(&["get", "NOPE", "--format", format]);
+        assert_eq!(output.status.code(), Some(1), "{format}: {}", stdout(&output));
+        assert!(stdout(&output).is_empty(), "{format}: {}", stdout(&output));
+        assert!(stderr(&output).contains("not found"), "{format}: {}", stderr(&output));
+    }
+}
+
+#[test]
 fn get_fails_when_private_key_is_missing() {
     let sb = Sandbox::new();
     sb.ok(&["init"]);
@@ -2567,15 +2584,6 @@ fn rotate_properties_with_duplicated_keys() {
     assert!(out.contains("db.password=two"), "{out}");
 }
 
-#[test]
-#[ignore = "known bug: review §4, get treats an empty value as missing and json prints missing keys"]
-fn get_empty_value_and_missing_key_in_json() {
-    let sb = Sandbox::new();
-    sb.write(".env", "EMPTY=\n");
-    assert_eq!(sb.ok(&["get", "EMPTY"]).trim(), r#"EMPTY="""#);
-    let output = sb.run(&["get", "NOPE", "--format", "json"]);
-    assert_ne!(output.status.code(), Some(0), "{}", stdout(&output));
-}
 
 /// Run with a timeout: `None` if the command was still running after `secs` (it is killed).
 fn run_with_timeout(sb: &Sandbox, args: &[&str], secs: u64) -> Option<Output> {
