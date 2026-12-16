@@ -2,7 +2,7 @@ use crate::commands::encrypt::add_or_replace_signature;
 use crate::commands::linter::lint;
 use crate::commands::model::{extract_front_matter, get_signature};
 use crate::commands::{
-    entry_line_count, get_dotenvx_home, get_public_key_name_for_file, is_encrypted_value_text,
+    entry_span, get_dotenvx_home, get_public_key_name_for_file, is_encrypted_value_text,
     is_sensitive_key, list_env_files, split_assignment, write_env_file,
 };
 use clap::ArgMatches;
@@ -82,14 +82,15 @@ fn is_public_key_name(key: &str) -> bool {
 }
 
 /// Check the content of an env file entry by entry: `export ` prefixes and `.properties` syntax
-/// are understood, and continuation lines of multi-line values are skipped.
+/// are understood, and continuation lines of multi-line values are skipped. Comments are always
+/// one line, even with an unclosed quote after a `=` (review §2.5).
 fn check_env_content(file_name: &str, content: &str) -> EnvCheckReport {
     let mut report = EnvCheckReport::default();
     let expected_public_key_name = get_public_key_name_for_file(file_name);
     let lines: Vec<&str> = content.lines().collect();
     let mut i = 0;
     while i < lines.len() {
-        let line_count = entry_line_count(file_name, &lines, i).max(1);
+        let line_count = entry_span(file_name, &lines, i);
         if let Some((_, key, value_text)) = split_assignment(file_name, lines[i]) {
             if is_public_key_name(key) {
                 if !report.public_key_found && key != expected_public_key_name {
@@ -251,6 +252,23 @@ mod tests {
         assert!(report.public_key_found);
         assert_eq!(report.key_warnings.len(), 1, "{:?}", report.key_warnings);
         assert!(report.key_warnings[0].contains("DB_PASSWORD"));
+    }
+
+    #[test]
+    fn test_check_env_content_comment_with_unclosed_quote() {
+        // review §2.5: a comment is never the start of a multi-line value
+        let report = check_env_content(
+            ".env",
+            "# say=\"hi\nDOTENV_PUBLIC_KEY=\"02aa\"\nDB_PASSWORD=plain\n",
+        );
+        assert!(report.public_key_found);
+        assert_eq!(report.key_warnings.len(), 1, "{:?}", report.key_warnings);
+        assert!(report.key_warnings[0].contains("DB_PASSWORD"));
+        let report = check_env_content(
+            ".env.properties",
+            "# say=a\\\ndotenv.public.key.properties=02aa\n",
+        );
+        assert!(report.public_key_found);
     }
 
     #[test]

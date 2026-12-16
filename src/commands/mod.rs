@@ -1012,7 +1012,7 @@ pub fn ending_of(raw_line: &str) -> &str {
 /// Every assignment is skipped as a whole, not only the one of the key being looked for: a
 /// continuation line of another entry (`MSG="a` / `KEY=b"`) must never be taken for a definition
 /// of `KEY` (review §1.2).
-fn entry_span(env_file: &str, lines: &[&str], start: usize) -> usize {
+pub fn entry_span(env_file: &str, lines: &[&str], start: usize) -> usize {
     let body = strip_embedded_pair_prefix(env_file, lines[start]);
     let is_entry = if env_file.ends_with(".properties") {
         // comments never continue, every other line may end with `\`
