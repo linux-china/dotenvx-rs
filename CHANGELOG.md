@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.4.35] - 2026-12-16
+
+### Fixed
+
+- Update ecies crate to `0.3.0`
+- Fix bugs reported by LLM
+
 ## [0.4.34] - 2026-10-21
 
 ### Added
