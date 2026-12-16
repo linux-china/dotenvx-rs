@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
@@ -76,6 +77,16 @@ impl Sandbox {
             .env("DOTENVX_DIR", self.dotenvx_dir())
             .env("NO_COLOR", "1")
             .stdin(Stdio::null());
+        // Detach from the controlling terminal: rpassword reads passwords from `/dev/tty`, not
+        // stdin, so a test run from a terminal (e.g. `cargo test` on macOS) would otherwise
+        // block on the prompt of `--seal`/`--unseal`/`set KEY -` instead of failing like in CI.
+        // SAFETY: `setsid` is async-signal-safe and touches no memory of the parent.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
         for var in PROFILE_ENV_VARS {
             cmd.env_remove(var);
         }

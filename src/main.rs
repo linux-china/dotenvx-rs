@@ -436,8 +436,7 @@ mod seal_tests {
     /// review §3.17: files sealed with a blank password by v0.3.1 and earlier still unseal
     #[test]
     fn test_unseal_accepts_legacy_blank_password() -> anyhow::Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("dotenvx-unseal-blank-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dotenvx-unseal-blank-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let keys = dir.join(".env.keys");
         let aes = dir.join(".env.keys.aes");
@@ -447,7 +446,10 @@ mod seal_tests {
             encrypt_bytes_to_file(b"DOTENV_PRIVATE_KEY=\"k1\"\n", &aes, password)?;
             let _ = std::fs::remove_file(&keys);
             unseal_env_keys(&aes, &keys, password)?;
-            assert!(std::fs::read_to_string(&keys)?.contains("k1"), "{password:?}");
+            assert!(
+                std::fs::read_to_string(&keys)?.contains("k1"),
+                "{password:?}"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
