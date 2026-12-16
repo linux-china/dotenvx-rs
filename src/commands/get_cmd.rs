@@ -81,7 +81,11 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
             decrypted_entries.insert(key_name.clone(), plain_value.clone());
         }
         if plain_value.starts_with("otpauth://totp") {
-            let otp_password = generate_totp_password(&plain_value).unwrap_or_default();
+            // an invalid TOTP URL is an error, not an empty password (review §3.14)
+            let otp_password = generate_totp_password(&plain_value).unwrap_or_else(|e| {
+                eprintln!("Error: invalid TOTP URL in '{key_name}' of {env_file}: {e}");
+                std::process::exit(1);
+            });
             let totp_password_key = format!("{key_name}_PASSWORD");
             decrypted_entries.insert(totp_password_key, otp_password);
         }

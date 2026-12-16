@@ -496,6 +496,27 @@ fn get_totp_url_adds_one_time_password() {
 }
 
 #[test]
+fn get_invalid_totp_url_is_an_error() {
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    // the secret is not valid base32
+    sb.ok(&[
+        "set",
+        "--encrypt",
+        "BAD_TOTP",
+        "otpauth://totp/Dotenvx:demo?secret=!!!&issuer=Dotenvx",
+    ]);
+    let output = sb.run(&["get", "BAD_TOTP", "--format", "json"]);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("invalid TOTP URL"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn del_removes_key_and_reports_missing_key() {
     let sb = Sandbox::new();
     sb.ok(&["init"]);
