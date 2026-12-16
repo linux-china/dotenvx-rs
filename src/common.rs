@@ -37,7 +37,11 @@ pub fn get_profile_name_from_env() -> Option<String> {
     for var in env_vars.iter() {
         if let Ok(value) = env::var(var) {
             if !value.is_empty() {
-                return Some(value);
+                return if value.contains(',') {
+                    Some(value.split(',').next().unwrap().to_string())
+                } else {
+                    Some(value)
+                }
             }
         }
     }
