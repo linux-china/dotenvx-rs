@@ -3,9 +3,9 @@ use crate::commands::model::{KeyPair, get_signature, sign_and_update_env_file_co
 use crate::commands::{
     EcKeyPair, construct_env_file_header, dotenv_keys_files_for_env_file, get_env_file_arg,
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
-    get_public_key_name_for_file, is_env_file_name, is_public_key_name, public_key_names_for_file,
-    read_dotenv_file, read_public_key_from_file, trim_private_key, write_env_file, write_key_pair,
-    write_private_key_to_file,
+    get_public_key_name_for_file, is_env_file_name, is_public_key_name, is_walkable,
+    public_key_names_for_file, read_dotenv_file, read_public_key_from_file, trim_private_key,
+    write_env_file, write_key_pair, write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -216,14 +216,7 @@ fn find_shared_key_users(
         let walker = walkdir::WalkDir::new(&root)
             .max_depth(3)
             .into_iter()
-            .filter_entry(|e| {
-                e.depth() == 0
-                    || !e.file_type().is_dir()
-                    || !matches!(
-                        e.file_name().to_str(),
-                        Some(".git" | "target" | "node_modules")
-                    )
-            });
+            .filter_entry(is_walkable);
         for entry in walker.filter_map(|e| e.ok()) {
             let Some(name) = entry.file_name().to_str() else {
                 continue;

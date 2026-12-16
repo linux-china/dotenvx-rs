@@ -1716,6 +1716,21 @@ fn is_env_file_name(file_name: &str) -> bool {
             .any(|suffix| file_name.ends_with(suffix))
 }
 
+/// Directories that hold VCS data, dependencies or build output: walks for env files skip them
+/// (review §3.19), so `ls` stays fast in big repos and doesn't list the `.env` files of packages.
+const SKIPPED_DIRS: [&str; 4] = [".git", "node_modules", "target", ".venv"];
+
+/// Whether a walk should descend into (or keep) `entry`: everything but the directories in
+/// [`SKIPPED_DIRS`] below the root (the root itself is always walked, e.g. `dotenvx ls target`).
+pub(crate) fn is_walkable(entry: &DirEntry) -> bool {
+    entry.depth() == 0
+        || !entry.file_type().is_dir()
+        || !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| SKIPPED_DIRS.contains(&name))
+}
+
 pub fn list_env_files<P: AsRef<Path>>(
     root: P,
     max_depth: usize,
@@ -1724,6 +1739,7 @@ pub fn list_env_files<P: AsRef<Path>>(
     walkdir::WalkDir::new(root)
         .max_depth(max_depth)
         .into_iter()
+        .filter_entry(is_walkable)
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .filter(|e| e.file_name().to_str().is_some_and(is_env_file_name))
@@ -2829,7 +2845,15 @@ mod tests {
             "app.env",
             "sub/.env.test",
             "sub/deeper/.env.dev",
+            ".git/.env",
+            "node_modules/pkg/.env",
+            "sub/node_modules/pkg/.env.test",
+            "target/.env",
+            ".venv/lib/.env",
         ] {
+            if let Some(parent) = root.join(name).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
             fs::write(root.join(name), "A=1\n").unwrap();
         }
         let names = |max_depth: usize, profile: &Option<String>| {
@@ -2852,6 +2876,12 @@ mod tests {
             vec![".env", ".env.prod", "sub/.env.test", "sub/deeper/.env.dev"]
         );
         assert_eq!(names(32, &Some("test".into())), vec!["sub/.env.test"]);
+        // a skipped directory is still walked when it is the root itself
+        let in_node_modules: Vec<String> = list_env_files(root.join("node_modules"), 32, &None)
+            .iter()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(in_node_modules, vec![".env"]);
     }
 
     #[test]
