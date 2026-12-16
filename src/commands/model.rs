@@ -422,7 +422,7 @@ pub fn read_dotenv_entries(
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let mut entries: HashMap<String, String> = HashMap::new();
     let reader = Cursor::new(content.as_bytes());
-    for (key, value) in dotenvy::from_read_iter(reader).flatten() {
+    for (key, value) in dotenvx_rs::raw_env::from_read_iter(reader).flatten() {
         entries.insert(key.clone(), value.clone());
     }
     Ok(entries)

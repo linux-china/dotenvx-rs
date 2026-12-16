@@ -279,7 +279,7 @@ fn parse_env_content_ordered(
             entries.push((key, value));
         })?;
     } else {
-        for item in dotenvy::from_read_iter(Cursor::new(content.as_bytes())) {
+        for item in dotenvx_rs::raw_env::from_read_iter(Cursor::new(content.as_bytes())) {
             entries.push(item?);
         }
     }

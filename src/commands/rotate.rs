@@ -275,7 +275,7 @@ fn read_raw_entries(
         Ok(read_dotenv_file(env_file)?.into_iter().collect())
     } else {
         let mut entries = HashSet::new();
-        for item in dotenvy::from_filename_iter(env_file)? {
+        for item in dotenvx_rs::raw_env::from_path_iter(env_file)? {
             entries.insert(item?);
         }
         Ok(entries)
@@ -464,7 +464,7 @@ mod tests {
     use super::*;
 
     fn raw_of(content: &str) -> HashSet<(String, String)> {
-        dotenvy::from_read_iter(content.as_bytes())
+        dotenvx_rs::raw_env::from_read_iter(content.as_bytes())
             .flatten()
             .collect()
     }

@@ -194,7 +194,7 @@ pub fn read_dotenv_file<P: AsRef<Path>>(
             entries.insert(key, new_value);
         })?;
     } else {
-        for (key, value) in dotenvy::from_filename_iter(path)?.flatten() {
+        for (key, value) in dotenvx_rs::raw_env::from_path_iter(path)?.flatten() {
             entries.insert(key.clone(), value.clone());
         }
     }
@@ -208,7 +208,7 @@ pub fn read_dotenv_url(
     let mut entries: HashMap<String, String> = HashMap::new();
     let body = read_content_from_dotenv_url(file_url, headers)?;
     let reader = io::Cursor::new(body.into_bytes());
-    for (key, value) in dotenvy::from_read_iter(reader).flatten() {
+    for (key, value) in dotenvx_rs::raw_env::from_read_iter(reader).flatten() {
         entries.insert(key.clone(), value.clone());
     }
     Ok(entries)

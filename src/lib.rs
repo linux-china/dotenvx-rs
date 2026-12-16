@@ -17,6 +17,7 @@
 
 pub mod common;
 pub mod dotenvx;
+pub mod raw_env;
 
 pub use dotenvx::{
     decrypt_dotenvx_item, dotenv, dotenv_entries, encrypt_dotenvx_item, from_path, get_private_key,

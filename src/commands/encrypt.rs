@@ -236,7 +236,7 @@ pub fn encrypt_env_entries(
             }
         })?;
     } else {
-        for item in dotenvy::from_filename_iter(env_file)? {
+        for item in dotenvx_rs::raw_env::from_path_iter(env_file)? {
             let (key, value) = &item?;
             // encrypt the value if it is not already encrypted or key contains _PLAIN
             if !key.contains("_PLAIN") && !value.starts_with("encrypted:") {
@@ -280,6 +280,54 @@ mod tests {
         assert_eq!(entries["HOST_PLAIN"], "localhost");
         // already encrypted values are kept as they are
         assert_eq!(entries["OLD"], already);
+    }
+
+    /// review §1.1: values with `$` must be encrypted as written, never expanded.
+    #[test]
+    fn test_encrypt_decrypt_keeps_dollar_values() {
+        let kp = EcKeyPair::generate();
+        let (pk, sk) = (kp.get_pk_hex(), kp.get_sk_hex());
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join(".env");
+        fs::write(
+            &env_file,
+            "A=pa$$word\nB=\"pa$word\"\nC=$HOME/bin\nD=${X}y\nE='$HOME'\nF=\"${HOME}\\$\"\n",
+        )
+        .unwrap();
+        let expected = [
+            ("A", "pa$$word"),
+            ("B", "pa$word"),
+            ("C", "$HOME/bin"),
+            ("D", "${X}y"),
+            ("E", "$HOME"),
+            ("F", "${HOME}$"),
+        ];
+        let entries: HashMap<_, _> = encrypt_env_entries(env_file.to_str().unwrap(), &pk)
+            .unwrap()
+            .into_iter()
+            .collect();
+        // decrypt writes `K=<dotenv_double_quote>`; reading that back must give the original again
+        let mut decrypted_file = String::new();
+        for (key, plain) in expected {
+            let decrypted = decrypt_env_item(&sk, &entries[key]).unwrap();
+            assert_eq!(decrypted, plain, "{key}");
+            decrypted_file.push_str(&format!(
+                "{key}={}\n",
+                crate::commands::dotenv_double_quote(&decrypted)
+            ));
+        }
+        fs::write(&env_file, &decrypted_file).unwrap();
+        let entries: HashMap<_, _> = encrypt_env_entries(env_file.to_str().unwrap(), &pk)
+            .unwrap()
+            .into_iter()
+            .collect();
+        for (key, plain) in expected {
+            assert_eq!(
+                decrypt_env_item(&sk, &entries[key]).unwrap(),
+                plain,
+                "{key}"
+            );
+        }
     }
 
     #[test]
