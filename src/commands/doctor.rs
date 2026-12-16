@@ -126,11 +126,19 @@ fn add_front_matter_uuid(content: &str, uuid: &str) -> String {
     // keep the line endings (CRLF) of the file and its trailing newline, or lack of it (review §3.6)
     let nl = line_ending_of(content);
     let (lines, raw) = split_lines(content);
-    if lines.first().is_some_and(|line| is_marker(line))
-        && let Some(end) = lines[1..].iter().position(|line| is_marker(line))
-    {
-        let (before, after) = raw.split_at(end + 1);
-        return format!("{}# uuid: {uuid}{nl}{}", before.concat(), after.concat());
+    if lines.first().is_some_and(|line| is_marker(line)) {
+        // put the uuid before the end marker; when the front matter has none, right after the
+        // opening marker, as `update_signature` does, instead of adding a second front matter
+        // on top (review §3.16)
+        let end = lines[1..]
+            .iter()
+            .position(|line| is_marker(line))
+            .map_or(1, |idx| idx + 1);
+        let (before, after) = raw.split_at(end);
+        let before = before.concat();
+        // the opening marker may be the last line, without a trailing newline
+        let sep = if before.ends_with('\n') { "" } else { nl };
+        return format!("{before}{sep}# uuid: {uuid}{nl}{}", after.concat());
     }
     let header = with_line_ending(
         &format!("# ---\n# uuid: {uuid}\n# name: app_name\n# group: group_name\n# ---\n"),
@@ -139,30 +147,43 @@ fn add_front_matter_uuid(content: &str, uuid: &str) -> String {
     format!("{header}{content}")
 }
 
+/// `file_content` with the front matter uuid added; a signed content is re-signed with `sign`
+/// and ends with a newline in the file's own line ending (review §3.16).
+fn content_with_front_matter_uuid(
+    file_content: &str,
+    uuid: &str,
+    sign: impl FnOnce(&str) -> Result<String, Box<dyn std::error::Error>>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut new_content = add_front_matter_uuid(file_content, uuid);
+    if get_signature(file_content).is_some() {
+        new_content = sign(&new_content)?;
+        if !new_content.ends_with('\n') {
+            new_content.push_str(line_ending_of(file_content));
+        }
+    }
+    Ok(new_content)
+}
+
 /// Add the missing front matter uuid to `file_path` atomically. A signed file is re-signed in
 /// memory before writing; when it cannot be re-signed the file is left untouched.
 fn fix_front_matter(file_name: &str, file_path: &Path, file_content: &str) {
     let env_file_uuid = uuid::Uuid::now_v7().to_string();
-    let mut new_content = add_front_matter_uuid(file_content, &env_file_uuid);
-    if get_signature(file_content).is_some() {
-        let env_file = file_path.to_string_lossy();
-        match add_or_replace_signature(&env_file, &new_content) {
-            Ok(signed) => new_content = signed,
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "Warning: {file_name} is signed but can not be re-signed, skip fixing: {e}"
-                    )
-                    .red()
-                );
-                return;
-            }
+    let env_file = file_path.to_string_lossy();
+    let new_content = match content_with_front_matter_uuid(file_content, &env_file_uuid, |c| {
+        add_or_replace_signature(&env_file, c)
+    }) {
+        Ok(content) => content,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                format!(
+                    "Warning: {file_name} is signed but can not be re-signed, skip fixing: {e}"
+                )
+                .red()
+            );
+            return;
         }
-        if !new_content.ends_with('\n') {
-            new_content.push('\n');
-        }
-    }
+    };
     // keep the env file's permissions (review 3.2)
     match write_env_file(file_path, new_content.as_bytes()) {
         Ok(()) => println!(
@@ -228,6 +249,8 @@ fn check_key_files_permissions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::EcKeyPair;
+    use crate::commands::model::sign_and_update_env_file_content;
 
     #[test]
     fn test_check_env_content_export_public_key() {
@@ -317,6 +340,40 @@ mod tests {
         assert_eq!(
             add_front_matter_uuid("A=1\r\n", "u1"),
             "# ---\r\n# uuid: u1\r\n# name: app_name\r\n# group: group_name\r\n# ---\r\nA=1\r\n"
+        );
+    }
+
+    /// review §3.16: a front matter without end marker gets the uuid, not a second front matter
+    #[test]
+    fn test_add_front_matter_uuid_into_unclosed_block() {
+        let content = add_front_matter_uuid("# ---\n# name: app\nA=1\n", "u1");
+        assert_eq!(content, "# ---\n# uuid: u1\n# name: app\nA=1\n");
+        assert!(has_front_matter_id(&content));
+        assert_eq!(
+            add_front_matter_uuid("# ---\r\nA=1\r\n", "u1"),
+            "# ---\r\n# uuid: u1\r\nA=1\r\n"
+        );
+        assert_eq!(add_front_matter_uuid("# ---", "u1"), "# ---\n# uuid: u1\n");
+    }
+
+    /// review §3.16: the newline added after re-signing is in the file's line ending
+    #[test]
+    fn test_content_with_front_matter_uuid_resigned_keeps_crlf() {
+        let sk = EcKeyPair::generate().get_sk_hex();
+        let sign = |c: &str| sign_and_update_env_file_content(&sk, c);
+        let signed =
+            sign_and_update_env_file_content(&sk, "# ---\r\n# name: app\r\n# ---\r\nA=1").unwrap();
+        assert!(get_signature(&signed).is_some());
+        let content = content_with_front_matter_uuid(&signed, "u1", sign).unwrap();
+        assert!(content.ends_with("A=1\r\n"), "{content:?}");
+        assert!(!content.replace("\r\n", "").contains('\n'), "{content:?}");
+        assert!(has_front_matter_id(&content));
+        assert!(get_signature(&content).is_some());
+        // an unsigned file keeps its (missing) trailing newline
+        assert_eq!(
+            content_with_front_matter_uuid("# ---\r\n# ---\r\nA=1", "u1", |_| unreachable!())
+                .unwrap(),
+            "# ---\r\n# uuid: u1\r\n# ---\r\nA=1"
         );
     }
 }
