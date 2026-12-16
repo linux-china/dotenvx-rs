@@ -1429,6 +1429,19 @@ pub fn get_env_file_arg(command_matches: &ArgMatches, profile: &Option<String>) 
         }
         return env_file.clone();
     }
+    detect_env_file(profile)
+}
+
+/// Whether the profile has a file of its own: `.env.{profile}`, `application-{profile}.properties`
+/// or the framework's equivalent. A profile inferred from `NODE_ENV` etc. is only used when it
+/// has one (review §1.2).
+pub fn profile_env_file_exists(profile_name: &str) -> bool {
+    Path::new(&detect_env_file(&Some(profile_name.to_string()))).exists()
+}
+
+/// The env file of `profile` when no `-f` is given: `.env[.{profile}]`, or the `.properties` /
+/// framework file when that one is missing. The returned file may not exist.
+fn detect_env_file(profile: &Option<String>) -> String {
     let dotenv_file = default_dotenv_file(profile);
     // if the file does not exist in the current dir, we try to detect it
     if !Path::new(&dotenv_file).exists() {

@@ -8,7 +8,8 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// load/decrypt .env file recursively from current directory to root directory
-/// if profile name detected in environment, such as `NODE_ENV`, `RUN_ENV`, `APP_ENV` is set in env, it will load .env.{profile} file
+/// if profile name detected in environment, such as `NODE_ENV`, `RUN_ENV`, `APP_ENV` is set in env, it will load .env.{profile} file,
+/// falling back to .env when no .env.{profile} file is found
 pub fn dotenv() -> dotenvy::Result<()> {
     if let Some(path) = find_dotenv_file()? {
         return from_path_with_dotenvx(&path, true);
@@ -49,8 +50,8 @@ pub fn dotenv_iter() -> dotenvy::Result<Vec<(String, String)>> {
     }
 }
 
-/// the .env file [`dotenv`] loads: `.env.{profile}` when a profile is set in the environment,
-/// otherwise `.env`, searched from the current directory up to the root directory
+/// the .env file [`dotenv`] loads: `.env.{profile}` when a profile is set in the environment
+/// and that file exists, otherwise `.env`, searched from the current directory up to the root directory
 fn find_dotenv_file() -> dotenvy::Result<Option<PathBuf>> {
     let dir = env::current_dir().map_err(dotenvy::Error::Io)?;
     Ok(find_dotenv_file_from(
@@ -59,12 +60,12 @@ fn find_dotenv_file() -> dotenvy::Result<Option<PathBuf>> {
     ))
 }
 
+/// `.env.{profile}` when a profile is given and that file exists in `dir` or above, otherwise
+/// `.env`: a profile inferred from `NODE_ENV` etc. without its file must not load nothing (review §2.6).
 fn find_dotenv_file_from(dir: &Path, profile_name: Option<&str>) -> Option<PathBuf> {
-    let env_file = match profile_name {
-        Some(name) => format!(".env.{name}"),
-        None => ".env".to_owned(),
-    };
-    find_env_file_path(dir, &env_file)
+    profile_name
+        .and_then(|name| find_env_file_path(dir, &format!(".env.{name}")))
+        .or_else(|| find_env_file_path(dir, ".env"))
 }
 
 /// Load/decrypt `env_file` from the given path into the process environment.
@@ -434,9 +435,10 @@ mod tests {
             vec![("KEY".to_owned(), "profile".to_owned())]
         );
 
+        // review §2.6: a profile without its file falls back to `.env`
         assert_eq!(
             find_dotenv_file_from(&child, Some("missing-profile-x")),
-            None
+            Some(root.path().join(".env"))
         );
     }
 

@@ -2969,12 +2969,7 @@ fn run_in_spring_project_without_env_file() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
-// Known bugs of review.md that are not fixed yet: remove the `#[ignore]` once they are.
-// ---------------------------------------------------------------------------------------------
-
 #[test]
-#[ignore = "known bug: review §2.1, an inferred profile (NODE_ENV) is treated as an explicit -p"]
 fn run_falls_back_to_env_when_inferred_profile_file_is_missing() {
     let sb = Sandbox::new();
     sb.ok(&["set", "API_TOKEN", "default-token"]);
@@ -2996,6 +2991,79 @@ fn run_falls_back_to_env_when_inferred_profile_file_is_missing() {
     assert!(!sb.path(".env.development").exists());
     assert!(sb.read(".env").contains("FOO="));
 }
+
+/// review §1.2: `NODE_ENV=development` without `.env.development` must encrypt `.env`, not create
+/// `.env.development` and a new key pair
+#[test]
+fn encrypt_ignores_inferred_profile_without_its_file() {
+    let sb = Sandbox::new();
+    sb.write(".env", "API_TOKEN=secret\n");
+    let output = sb
+        .command(["encrypt"])
+        .env("NODE_ENV", "development")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sb.path(".env.development").exists());
+    let env = sb.read(".env");
+    assert!(env.contains("DOTENV_PUBLIC_KEY="), "{env}");
+    assert!(env.contains("API_TOKEN=\"encrypted:"), "{env}");
+    let keys = sb.read(".env.keys");
+    assert!(!keys.contains("DOTENV_PRIVATE_KEY_DEVELOPMENT"), "{keys}");
+}
+
+#[test]
+fn set_and_get_ignore_inferred_profile_without_its_file() {
+    let sb = Sandbox::new();
+    let output = sb
+        .command(["set", "API_TOKEN", "abc"])
+        .env("APP_ENV", "staging")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sb.path(".env.staging").exists());
+    assert!(sb.read(".env").contains("API_TOKEN=\"encrypted:"));
+
+    let output = sb
+        .command(["get", "API_TOKEN"])
+        .env("NODE_ENV", "development")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), r#"API_TOKEN="abc""#);
+}
+
+/// an inferred profile whose file exists is still used
+#[test]
+fn inferred_profile_is_used_when_its_file_exists() {
+    let sb = Sandbox::new();
+    sb.ok(&["set", "API_TOKEN", "default-token"]);
+    sb.ok(&["-p", "production", "set", "API_TOKEN", "prod-token"]);
+    let output = sb
+        .command(["get", "API_TOKEN"])
+        .env("NODE_ENV", "production")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), r#"API_TOKEN="prod-token""#);
+
+    let output = sb
+        .command(["set", "--plain", "FOO", "bar"])
+        .env("NODE_ENV", "production")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(sb.read(".env.production").contains("FOO="));
+    assert!(!sb.read(".env").contains("FOO="));
+
+    // an explicit -p still creates the profile file
+    sb.ok(&["-p", "qa", "set", "--plain", "BAR", "baz"]);
+    assert!(sb.path(".env.qa").exists());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Known bugs of review.md that are not fixed yet: remove the `#[ignore]` once they are.
+// ---------------------------------------------------------------------------------------------
 
 #[test]
 fn rotate_keeps_env_file_permissions() {

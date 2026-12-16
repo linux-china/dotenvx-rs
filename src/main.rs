@@ -14,6 +14,7 @@ use crate::commands::keypair::keypair_command;
 use crate::commands::link::link_command;
 use crate::commands::linter::linter_command;
 use crate::commands::list::ls_command;
+use crate::commands::profile_env_file_exists;
 use crate::commands::rotate::rotate_command;
 use crate::commands::run::{run_command, run_command_line};
 use crate::commands::set_cmd::set_command;
@@ -371,15 +372,14 @@ fn unseal_env_keys(
     write_file_atomic(keys_file_path, plain_text.as_bytes())
 }
 
+/// The `-p` profile, or else the profile inferred from `NODE_ENV`, `APP_ENV`, ... when that
+/// profile has a file of its own. Otherwise no profile: a shell with `NODE_ENV=development`
+/// must not send `encrypt`/`set`/`get`/... to a new `.env.development` (review §1.2).
 fn get_profile(global_matches: &ArgMatches) -> Option<String> {
-    let profile = global_matches
-        .get_one::<String>("profile")
-        .map(|s| s.to_owned());
-    // If profile is not set, try to read from environment variables
-    if profile.is_none() {
-        return get_profile_name_from_env();
+    if let Some(profile) = global_matches.get_one::<String>("profile") {
+        return Some(profile.to_owned());
     }
-    profile
+    get_profile_name_from_env().filter(|name| profile_env_file_exists(name))
 }
 
 #[cfg(test)]
