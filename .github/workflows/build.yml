@@ -20,6 +20,12 @@ jobs:
       - uses: actions/checkout@v5
       - name: Build
         run: cargo build --verbose
+      - name: Test
+        # an isolated global key store: without DOTENVX_DIR the key store tests would be
+        # skipped (with CI set, `isolated_dotenvx_dir` fails them instead)
+        env:
+          DOTENVX_DIR: ${{ runner.temp }}/dotenvx
+        run: cargo test --verbose
 
   build-windows:
     runs-on: windows-latest

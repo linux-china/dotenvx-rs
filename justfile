@@ -1,6 +1,15 @@
 build:
     cargo build --bins
 
+# run all tests with DOTENVX_DIR pointing to a temporary directory, so the tests that write
+# the global key store run instead of being skipped, e.g. `just test`, `just test cli_test`
+test *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="$(mktemp -d)"
+    trap 'rm -rf "$dir"' EXIT
+    DOTENVX_DIR="$dir" cargo test {{args}}
+
 dist-build:
     dist build --target x86_64-apple-darwin
 

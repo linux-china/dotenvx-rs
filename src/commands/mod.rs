@@ -1711,9 +1711,15 @@ pub(crate) mod test_support {
 
     /// The global store directory, if `DOTENVX_DIR` points somewhere other than the real
     /// `$HOME/.dotenvx`. Tests that write the global key store must skip otherwise
-    /// (see AGENTS.md: run them with `DOTENVX_DIR=$HOME/.dotenvx2`).
+    /// (see AGENTS.md: run them with `DOTENVX_DIR=$HOME/.dotenvx2`, or use `just test`).
+    ///
+    /// Under CI (`CI` set, as GitHub Actions does) a missing `DOTENVX_DIR` is an error
+    /// instead of a skip, so these tests can't be skipped silently (review §5.3).
     pub(crate) fn isolated_dotenvx_dir() -> Option<PathBuf> {
         let Some(dir) = std::env::var_os("DOTENVX_DIR").map(PathBuf::from) else {
+            if running_in_ci() {
+                panic!("DOTENVX_DIR must be set in CI, otherwise the key store tests are skipped");
+            }
             eprintln!("skip: DOTENVX_DIR not set");
             return None;
         };
@@ -1729,6 +1735,11 @@ pub(crate) mod test_support {
             return None;
         }
         Some(dir)
+    }
+
+    /// `CI` is set to a non-empty value other than `false`/`0`.
+    fn running_in_ci() -> bool {
+        std::env::var("CI").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false"))
     }
 }
 
