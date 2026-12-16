@@ -182,6 +182,12 @@ pub fn build_dotenvx_app() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("if-exists")
+                .long("if-exists")
+                .help("Do nothing and exit 0 if the local env file does not exist, e.g. in wrapper scripts")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("value")
                 .help("Decrypt the encrypted value. If different environment, please use `dotenvx -p <profile> decrypt`")
                 .index(1)

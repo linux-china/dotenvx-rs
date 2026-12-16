@@ -41,6 +41,10 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let file_name = env_file_name(&env_file);
     if !is_remote_env {
         if !std::path::Path::new(&env_file).exists() {
+            // `--if-exists`: a missing env file is not an error, e.g. for the python wrapper (review §3.19)
+            if command_matches.get_flag("if-exists") {
+                return;
+            }
             eprintln!(
                 "{}",
                 format!("✘ The specified env file '{env_file}' does not exist.").red()
