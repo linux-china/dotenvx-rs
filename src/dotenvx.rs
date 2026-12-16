@@ -9,16 +9,7 @@ use std::path::{Path, PathBuf};
 /// load/decrypt .env file recursively from current directory to root directory
 /// if profile name detected in environment, such as `NODE_ENV`, `RUN_ENV`, `APP_ENV` is set in env, it will load .env.{profile} file
 pub fn dotenv() -> dotenvy::Result<()> {
-    // load profile env
-    let profile_name = get_profile_name_from_env();
-    let env_file = if let Some(name) = &profile_name {
-        format!(".env.{name}")
-    } else {
-        ".env".to_owned()
-    };
-    let env_file_path =
-        find_env_file_path(&env::current_dir().map_err(dotenvy::Error::Io)?, &env_file);
-    if let Some(path) = env_file_path {
+    if let Some(path) = find_dotenv_file()? {
         return from_path_with_dotenvx(&path, true);
     }
     Ok(())
@@ -26,17 +17,8 @@ pub fn dotenv() -> dotenvy::Result<()> {
 
 /// load/decrypt .env file recursively from current directory to root directory as a HashMap
 pub fn dotenv_entries() -> dotenvy::Result<HashMap<String, String>> {
-    // load profile env
-    let profile_name = get_profile_name_from_env();
-    let env_file = if let Some(name) = &profile_name {
-        format!(".env.{name}")
-    } else {
-        ".env".to_owned()
-    };
     let mut entries = HashMap::new();
-    let env_file_path =
-        find_env_file_path(&env::current_dir().map_err(dotenvy::Error::Io)?, &env_file);
-    if let Some(path) = env_file_path {
+    if let Some(path) = find_dotenv_file()? {
         // propagate the read/decrypt error: an empty map means "no variables", not "failed" (review #9)
         entries.extend(from_path_iter(path)?);
     }
@@ -48,16 +30,36 @@ pub fn dotenv_override() -> dotenvy::Result<()> {
     dotenv()
 }
 
-pub fn dotenv_iter<P: AsRef<Path>>() -> dotenvy::Result<Vec<(String, String)>> {
-    let public_key = get_public_key(".env");
-    let private_key = private_key_for_file(&public_key, &None, Path::new(".env"));
-    let mut items: Vec<(String, String)> = vec![];
-    for x in dotenvy::dotenv_iter()? {
-        let (key, value) = x?;
-        let plain_value = check_and_decrypt(&private_key, &public_key, value)?;
-        items.push((key, plain_value));
+/// find .env (or .env.{profile}) from current directory to root directory, like [`dotenv`],
+/// and return its decrypted entries without touching the process environment.
+///
+/// The keys are looked up for the file that is read, so the public key, the profile and the
+/// private key all belong to the same file (review §3.1).
+/// Unlike [`dotenv_entries`], and like `dotenvy::dotenv_iter`, a missing file is an
+/// `Io(NotFound)` error.
+pub fn dotenv_iter() -> dotenvy::Result<Vec<(String, String)>> {
+    match find_dotenv_file()? {
+        Some(path) => from_path_iter(path),
+        None => Err(dotenvy::Error::Io(io::Error::from(ErrorKind::NotFound))),
     }
-    Ok(items)
+}
+
+/// the .env file [`dotenv`] loads: `.env.{profile}` when a profile is set in the environment,
+/// otherwise `.env`, searched from the current directory up to the root directory
+fn find_dotenv_file() -> dotenvy::Result<Option<PathBuf>> {
+    let dir = env::current_dir().map_err(dotenvy::Error::Io)?;
+    Ok(find_dotenv_file_from(
+        &dir,
+        get_profile_name_from_env().as_deref(),
+    ))
+}
+
+fn find_dotenv_file_from(dir: &Path, profile_name: Option<&str>) -> Option<PathBuf> {
+    let env_file = match profile_name {
+        Some(name) => format!(".env.{name}"),
+        None => ".env".to_owned(),
+    };
+    find_env_file_path(dir, &env_file)
 }
 
 /// load/decrypt env_file from a given path
@@ -320,6 +322,43 @@ mod tests {
         let key = format!("DOTENVX_FROM_READ_{}", uuid::Uuid::now_v7().simple());
         from_read(Cursor::new(format!("{key}=plain\n"))).unwrap();
         assert_eq!(env::var(&key).unwrap(), "plain");
+    }
+
+    #[test]
+    fn test_dotenv_iter_needs_no_type_annotations() {
+        // review §3.1: the unused generic parameter made `dotenv_iter()` fail to compile
+        let _: fn() -> dotenvy::Result<Vec<(String, String)>> = dotenv_iter;
+    }
+
+    #[test]
+    fn test_find_dotenv_file_from_searches_parents_with_profile() {
+        // review §3.1: the file is found upwards and the profile picks `.env.{profile}`,
+        // and from_path_iter on that file reads the keys of that same file
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("a").join("b");
+        fs::create_dir_all(&child).unwrap();
+        let profile = format!("t{}", uuid::Uuid::now_v7().simple());
+        fs::write(root.path().join(".env"), "KEY=base\n").unwrap();
+        fs::write(root.path().join(format!(".env.{profile}")), "KEY=profile\n").unwrap();
+
+        let base = find_dotenv_file_from(&child, None).unwrap();
+        assert_eq!(base, root.path().join(".env"));
+        assert_eq!(
+            from_path_iter(&base).unwrap(),
+            vec![("KEY".to_owned(), "base".to_owned())]
+        );
+
+        let with_profile = find_dotenv_file_from(&child, Some(&profile)).unwrap();
+        assert_eq!(with_profile, root.path().join(format!(".env.{profile}")));
+        assert_eq!(
+            from_path_iter(&with_profile).unwrap(),
+            vec![("KEY".to_owned(), "profile".to_owned())]
+        );
+
+        assert_eq!(
+            find_dotenv_file_from(&child, Some("missing-profile-x")),
+            None
+        );
     }
 
     #[test]
