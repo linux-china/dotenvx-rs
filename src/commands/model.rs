@@ -62,7 +62,7 @@ impl DotenvxKeyStore {
             let file_content = fs::read_to_string(&env_keys_json_file)?;
             return Self::from_json(&file_content);
         }
-        Err(anyhow!("$HOME/.dotenvx/.env.keys.json not foud"))
+        Err(anyhow!("$HOME/.dotenvx/.env.keys.json not found"))
     }
 
     /// Load the global key store, or create an empty one ONLY if the file does not exist.
