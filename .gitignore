@@ -126,7 +126,6 @@ Cargo.lock
 
 # End of https://www.toptal.com/developers/gitignore/api/rust,visualstudiocode,jetbrains+all
 
-.env.keys
 bin/
 .envrc
 review.md
