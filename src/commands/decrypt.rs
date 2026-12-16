@@ -27,7 +27,10 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         verify_signature(&env_file);
         return;
     }
-    let is_stdout = command_matches.get_flag("stdout");
+    // `--format` only makes sense on stdout: it implies `--stdout` instead of being silently
+    // ignored while the file is rewritten in place (review §3.16)
+    let is_stdout =
+        command_matches.get_flag("stdout") || command_matches.get_one::<String>("format").is_some();
     let is_dump = command_matches.get_flag("dump");
     let is_remote_env = is_remote_env_file(&env_file);
     // a remote env file can't be written back: only print the decrypted content (review 2.7)

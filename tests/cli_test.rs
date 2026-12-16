@@ -1033,6 +1033,17 @@ fn decrypt_in_place_and_to_stdout() {
     let dump = parse_json(&sb.ok(&["decrypt", "--dump"]));
     assert_eq!(dump["API_TOKEN"], "s3cr3t");
 
+    // `--format` implies `--stdout`: the file is left alone (review §3.16)
+    let json = parse_json(&sb.ok(&["decrypt", "--format", "json"]));
+    assert_eq!(json["API_TOKEN"], "s3cr3t");
+    let text = sb.ok(&["decrypt", "--format", "text"]);
+    assert_eq!(raw_value(&text, "API_TOKEN").as_deref(), Some("s3cr3t"));
+    assert_eq!(
+        sb.read(".env"),
+        encrypted,
+        "--format must not modify the file"
+    );
+
     let only = parse_json(&sb.ok(&[
         "decrypt",
         "--stdout",
