@@ -1,5 +1,4 @@
 use crate::clap_app::build_dotenvx_app;
-use crate::commands::cloud::cloud_command;
 use crate::commands::completion::completion_command;
 use crate::commands::crypt_util::{
     decrypt_file_to_bytes, encrypt_bytes_to_file, write_file_atomic,
@@ -133,7 +132,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "rotate" => rotate_command(command_matches, &profile),
             "lint" => linter_command(command_matches),
             "doctor" => doctor_command(command_matches),
-            "cloud" => cloud_command(command_matches),
             "completion" => completion_command(command_matches),
             // `dotenvx run` without `-- command`: nothing to run
             "run" => std::process::exit(run_command(&[], command_matches, &profile)),

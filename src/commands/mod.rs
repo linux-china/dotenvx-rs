@@ -60,10 +60,8 @@ pub mod run;
 pub mod set_cmd;
 pub mod verify;
 
-pub mod cloud;
 pub mod completion;
 pub mod doctor;
-pub mod dotenvx_cloud;
 pub mod framework;
 pub mod link;
 pub mod linter;
