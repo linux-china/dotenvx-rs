@@ -116,7 +116,7 @@ pub fn decrypt_value(profile: &Option<String>, encrypted_value: &str) {
         }
     } else {
         eprintln!("{}",
-                  "Private key not found, please check the DOTENV_PRIVATE_KEY environment variable or '.env.key' file.".red()
+                  "Private key not found, please check the DOTENV_PRIVATE_KEY environment variable or '.env.keys' file.".red()
         );
         std::process::exit(1);
     }
