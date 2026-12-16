@@ -1,7 +1,7 @@
 use crate::commands::model::{DotenvxKeyStore, KeyPair};
 use crate::commands::{
-    EcKeyPair, KEYS_FILE_NAME, find_all_keys, get_env_file_arg, get_private_key,
-    get_private_key_for_file, get_private_key_name, get_public_key_for_file, get_public_key_name,
+    EcKeyPair, find_all_keys, get_env_file_arg, get_private_key, get_private_key_for_file,
+    get_private_key_name, get_public_key_for_file, get_public_key_name, keys_file_for_env_file,
     write_key_pair, write_private_key_to_file, write_public_key_to_file,
 };
 use clap::ArgMatches;
@@ -9,7 +9,6 @@ use colored::Colorize;
 use colored_json::to_colored_json_auto;
 use comfy_table::Table;
 use dotenvx_rs::common::get_profile_name_from_file;
-use std::path::{Path, PathBuf};
 
 pub fn keypair_command(command_matches: &ArgMatches, profile: &Option<String>) {
     // import private key
@@ -190,14 +189,6 @@ fn list_all_pairs() {
     println!("{table}");
 }
 
-/// `.env.keys` in the same directory as `env_file`.
-fn keys_file_for_env_file(env_file: &str) -> PathBuf {
-    match Path::new(env_file).parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join(KEYS_FILE_NAME),
-        _ => PathBuf::from(KEYS_FILE_NAME),
-    }
-}
-
 fn non_empty(value: String) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -210,18 +201,6 @@ fn non_empty(value: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_keys_file_for_env_file() {
-        assert_eq!(
-            keys_file_for_env_file(".env"),
-            PathBuf::from(KEYS_FILE_NAME)
-        );
-        assert_eq!(
-            keys_file_for_env_file("config/.env.prod"),
-            Path::new("config").join(KEYS_FILE_NAME)
-        );
-    }
 
     #[test]
     fn test_non_empty() {

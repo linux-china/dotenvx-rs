@@ -3,9 +3,9 @@ use crate::commands::decrypt::{parse_env_entry, read_env_items};
 use crate::commands::encrypt::inline_comment;
 use crate::commands::model::KeyPair;
 use crate::commands::{
-    KEYS_FILE_NAME, construct_env_file_header, dotenv_double_quote, entry_line_count,
-    get_dotenvx_home, get_private_key_for_file, get_private_key_name_for_file,
-    get_public_key_for_file, get_public_key_name_for_file, is_public_key_name, is_sensitive_key,
+    construct_env_file_header, dotenv_double_quote, entry_line_count, get_dotenvx_home,
+    get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
+    get_public_key_name_for_file, is_public_key_name, is_sensitive_key, keys_file_for_env_file,
     private_key_exists_in_file, properties_escape, resign_env_file_if_signed, split_assignment,
     write_key_pair, write_private_key_to_file,
 };
@@ -14,7 +14,7 @@ use colored_json::Paint;
 use dotenvx_rs::common::get_profile_name_from_file;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn fail(message: impl std::fmt::Display) -> ! {
     eprintln!("{}", format!("✘ {message}").red());
@@ -99,9 +99,12 @@ fn sync_to_new_target(source: &str, target: &str) {
     let target_file_path = Path::new(target);
     // `sub/.env` maps to `DOTENV_PRIVATE_KEY` too: never replace an existing key (review #1)
     let private_key_name = get_private_key_name_for_file(target);
-    if private_key_exists_in_file(KEYS_FILE_NAME, &private_key_name) {
+    // the `.env.keys` next to the target, not the one in cwd (review §3.3)
+    let keys_file = keys_file_for_env_file(target);
+    if private_key_exists_in_file(&keys_file, &private_key_name) {
         fail(format!(
-            "{private_key_name} already exists in {KEYS_FILE_NAME}, refusing to overwrite it. Please use another target file name or run sync in the directory of {target}."
+            "{private_key_name} already exists in {}, refusing to overwrite it. Please use another target file name.",
+            keys_file.display()
         ));
     }
     let source_file_content = fs::read_to_string(source)
@@ -176,13 +179,12 @@ fn sync_to_new_target(source: &str, target: &str) {
     if let Ok(absolute_path) = std::path::absolute(target_file_path) {
         key_pair.path = Some(absolute_path.to_string_lossy().to_string());
     }
-    if PathBuf::from(KEYS_FILE_NAME).exists() {
-        // local .env.keys
-        if let Err(e) =
-            write_private_key_to_file(KEYS_FILE_NAME, &private_key_name, &key_pair, false)
-        {
+    if keys_file.exists() {
+        // local .env.keys next to the target
+        if let Err(e) = write_private_key_to_file(&keys_file, &private_key_name, &key_pair, false) {
             fail(format!(
-                "Failed to write private key to {KEYS_FILE_NAME}: {e}, {target} not created"
+                "Failed to write private key to {}: {e}, {target} not created",
+                keys_file.display()
             ));
         }
     } else {

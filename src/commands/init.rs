@@ -3,12 +3,13 @@ use crate::commands::model::KeyPair;
 use crate::commands::{
     EcKeyPair, KEYS_FILE_NAME, create_env_file, get_dotenvx_home, get_env_file_arg,
     get_private_key_name, get_private_key_name_for_file, is_public_key_included,
-    private_key_exists_in_file, write_key_pair, write_key_pairs, write_private_key_to_file,
+    keys_file_for_env_file, private_key_exists_in_file, write_key_pair, write_key_pairs,
+    write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored::Colorize;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
     if command_matches.get_flag("stdout") {
@@ -44,11 +45,14 @@ pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let public_key = kp.get_pk_hex();
     // `sub/.env`, `app.env`, `configs/.env` all map to `DOTENV_PRIVATE_KEY`: never replace an existing key (review #1)
     let private_key_name = get_private_key_name_for_file(&env_file);
-    if private_key_exists_in_file(KEYS_FILE_NAME, &private_key_name) {
+    // the `.env.keys` next to the env file, not the one in cwd (review §3.3)
+    let keys_file = keys_file_for_env_file(&env_file);
+    if private_key_exists_in_file(&keys_file, &private_key_name) {
         eprintln!(
             "{}",
             format!(
-                "{private_key_name} already exists in {KEYS_FILE_NAME}, refusing to overwrite it. Please use another env file name or run init in the directory of {env_file}."
+                "{private_key_name} already exists in {}, refusing to overwrite it. Please use another env file name.",
+                keys_file.display()
             )
             .red()
         );
@@ -64,13 +68,15 @@ pub fn init_command(command_matches: &ArgMatches, profile: &Option<String>) {
         profile,
     );
     key_pair.path = Some(absolute_env_file_path(&env_file));
-    if PathBuf::from(KEYS_FILE_NAME).exists() {
-        if let Err(e) =
-            write_private_key_to_file(KEYS_FILE_NAME, &private_key_name, &key_pair, false)
-        {
+    if keys_file.exists() {
+        if let Err(e) = write_private_key_to_file(&keys_file, &private_key_name, &key_pair, false) {
             eprintln!(
                 "{}",
-                format!("Failed to write private key to {KEYS_FILE_NAME}: {e}").red()
+                format!(
+                    "Failed to write private key to {}: {e}. {env_file} is not created.",
+                    keys_file.display()
+                )
+                .red()
             );
             std::process::exit(1);
         }

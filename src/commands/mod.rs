@@ -968,6 +968,15 @@ pub fn write_public_key_to_file<P: AsRef<Path>>(
 }
 
 /// Whether `env_keys_file` already holds a private key named `private_key_name`.
+/// `.env.keys` in the same directory as `env_file`: `init`, `sync` and `keypair --dump` keep the
+/// private key next to the env file, where the lookup searches first (review §3.3).
+pub fn keys_file_for_env_file(env_file: &str) -> PathBuf {
+    match Path::new(env_file).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(KEYS_FILE_NAME),
+        _ => PathBuf::from(KEYS_FILE_NAME),
+    }
+}
+
 pub fn private_key_exists_in_file<P: AsRef<Path>>(
     env_keys_file: P,
     private_key_name: &str,
@@ -1045,7 +1054,11 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
             write_private_file(&env_keys_file, new_content.as_bytes())?;
             println!(
                 "{}",
-                format!("✔ private key({private_key_short}...) added in {file_name}").green()
+                format!(
+                    "✔ private key({private_key_short}...) added in {}",
+                    env_keys_file.as_ref().display()
+                )
+                .green()
             );
         } else if existing_private_key.as_deref() != Some(private_key_value.as_str()) {
             if !overwrite {
@@ -1618,6 +1631,18 @@ mod tests {
             env::remove_var(&pk_name);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_keys_file_for_env_file() {
+        assert_eq!(
+            keys_file_for_env_file(".env"),
+            PathBuf::from(KEYS_FILE_NAME)
+        );
+        assert_eq!(
+            keys_file_for_env_file("config/.env.prod"),
+            Path::new("config").join(KEYS_FILE_NAME)
+        );
     }
 
     #[test]
