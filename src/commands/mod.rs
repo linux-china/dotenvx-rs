@@ -271,28 +271,67 @@ pub fn read_dotenv_file<P: AsRef<Path>>(
             entries.insert(key, unquote_properties_value(value));
         })?;
     } else {
-        collect_raw_entries(dotenvx_rs::raw_env::from_path_iter(path)?, &mut entries)?;
+        let source = path.as_ref().display().to_string();
+        collect_raw_entries(
+            dotenvx_rs::raw_env::from_path_iter(&path)?,
+            &mut entries,
+            &source,
+        )?;
     }
     Ok(entries)
 }
 
-/// Collect the entries of a raw dotenv iterator. A line that doesn't parse is skipped, but an I/O
-/// error stops the reading: it repeats on every call (e.g. reading a directory), `.flatten()`
-/// would loop forever (review §1.1).
+/// Collect the entries of a raw dotenv iterator. The first error is returned: an I/O error
+/// repeats on every call (e.g. reading a directory), `.flatten()` would loop forever
+/// (review §1.1); a line that does not parse (e.g. an unclosed quote, which swallows the rest of
+/// the file) must not make the keys after it silently disappear (review §2.9). `source` names
+/// the file or URL in the error message.
 fn collect_raw_entries<R: io::Read>(
     iter: dotenvx_rs::raw_env::Iter<R>,
     entries: &mut HashMap<String, String>,
-) -> io::Result<()> {
+    source: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut previous_key: Option<String> = None;
     for item in iter {
         match item {
             Ok((key, value)) => {
+                previous_key = Some(key.clone());
                 entries.insert(key, value);
             }
-            Err(dotenvy::Error::Io(e)) => return Err(e),
-            Err(_) => {}
+            Err(dotenvy::Error::Io(e)) => return Err(e.into()),
+            Err(e) => {
+                let hint = line_parse_hint(&e, previous_key.as_deref());
+                return Err(format!("failed to parse {source}: {hint}").into());
+            }
         }
     }
     Ok(())
+}
+
+/// Describe a parse error without its text: the text of a bad line may hold a secret (and with
+/// an unclosed quote it is the whole rest of the file, private keys of `.env.keys` included),
+/// so only key names are shown: the bad entry's own key when the error text starts with it (a
+/// bad value only carries the value), else the key of the entry before it.
+fn line_parse_hint(error: &dotenvy::Error, previous_key: Option<&str>) -> String {
+    let dotenvy::Error::LineParse(text, index) = error else {
+        return error.to_string();
+    };
+    let key = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_once('='))
+        .map(|(key, _)| key.trim().trim_start_matches("export ").trim())
+        .filter(|key| !key.is_empty());
+    let entry = match (key, previous_key) {
+        (Some(key), _) => format!("the entry of `{key}`"),
+        (None, Some(previous)) => format!("the entry after `{previous}`"),
+        (None, None) => "the first entry".to_owned(),
+    };
+    if *index >= text.len() {
+        format!("{entry} has an unclosed quote, it runs to the end of the file")
+    } else {
+        format!("{entry} is not a valid line")
+    }
 }
 
 pub fn read_dotenv_url(
@@ -302,7 +341,11 @@ pub fn read_dotenv_url(
     let mut entries: HashMap<String, String> = HashMap::new();
     let body = read_content_from_dotenv_url(file_url, headers)?;
     let reader = io::Cursor::new(body.into_bytes());
-    collect_raw_entries(dotenvx_rs::raw_env::from_read_iter(reader), &mut entries)?;
+    collect_raw_entries(
+        dotenvx_rs::raw_env::from_read_iter(reader),
+        &mut entries,
+        file_url,
+    )?;
     Ok(entries)
 }
 
@@ -1660,6 +1703,36 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_read_dotenv_file_returns_parse_error() {
+        // review §2.9: the first bad line is an error, its text (maybe a secret) is not shown
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        let cases = [
+            (
+                "A=1\nB=\"secret\nC=3\n",
+                "the entry of `B` has an unclosed quote",
+            ),
+            (
+                "A=1\nB=x secret\nC=3\n",
+                "the entry after `A` is not a valid line",
+            ),
+            ("B=x secret\n", "the first entry is not a valid line"),
+        ];
+        for (content, expected) in cases {
+            fs::write(&file, content).unwrap();
+            let err = read_dotenv_file(&file).unwrap_err().to_string();
+            assert!(
+                err.contains("failed to parse") && err.contains(expected),
+                "{err}"
+            );
+            assert!(!err.contains("secret"), "{err}");
+        }
+        fs::write(&file, "A=1\n# comment\nB=\"two\nlines\"\n").unwrap();
+        let entries = read_dotenv_file(&file).unwrap();
+        assert_eq!(entries.get("B").map(String::as_str), Some("two\nlines"));
+    }
 
     #[test]
     fn test_read_properties_lone_double_quote() {

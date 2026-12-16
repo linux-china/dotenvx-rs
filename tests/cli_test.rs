@@ -2017,13 +2017,18 @@ fn profile_with_dash_keeps_env_keys_readable() {
 
 #[test]
 fn private_key_write_is_rolled_back_when_it_cannot_be_read_back() {
-    // review §1.2: an unterminated quote swallows the appended key, so .env.keys is restored
+    // review §1.2: an unterminated quote would swallow an appended key. Since review §2.9 the
+    // broken .env.keys is reported before anything is written (the rollback stays as a fallback)
     let sb = Sandbox::new();
     sb.write(".env.keys", "BROKEN=\"abc\n");
     sb.write(".env", "API_TOKEN=abc\n");
     let output = sb.run(&["encrypt"]);
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
-    assert!(stderr(&output).contains("restored"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("failed to parse") && stderr(&output).contains("`BROKEN`"),
+        "{}",
+        stderr(&output)
+    );
     assert!(!stderr(&output).contains("panicked"), "{}", stderr(&output));
     assert_eq!(sb.read(".env.keys"), "BROKEN=\"abc\n");
     assert_eq!(sb.read(".env"), "API_TOKEN=abc\n");
@@ -2405,6 +2410,39 @@ fn env_directory_does_not_hang() {
             .unwrap_or_else(|| panic!("dotenvx {args:?} hangs when .env is a directory"));
         assert!(output.status.success(), "{args:?}: {}", stderr(&output));
     }
+}
+
+#[test]
+fn parse_errors_are_reported_instead_of_hiding_keys() {
+    // review §2.9: an unclosed quote swallows the rest of the file, the keys after it must not
+    // be reported as missing, and the error must not echo the swallowed text
+    let sb = Sandbox::new();
+    sb.write(".env", "A=1\nB=\"secret-value\nC=3\n");
+    let output = sb.run(&["get", "C"]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("failed to parse .env"), "{err}");
+    assert!(
+        err.contains("`B`") && err.contains("unclosed quote"),
+        "{err}"
+    );
+    assert!(!err.contains("not found"), "{err}");
+    assert!(!err.contains("secret-value"), "{err}");
+
+    // a bad line in `.env.keys` must not make `set` generate a new key pair
+    sb.write(".env", "A=1\n");
+    let keys = "X=\"bad\nDOTENV_PRIVATE_KEY=9b3f2e3c6a1d4f5e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f\n";
+    sb.write(".env.keys", keys);
+    let output = sb.run(&["set", "K", "v"]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("failed to parse") && err.contains(".env.keys"),
+        "{err}"
+    );
+    assert!(!err.contains("9b3f2e3c"), "{err}");
+    assert_eq!(sb.read(".env.keys"), keys);
+    assert_eq!(sb.read(".env"), "A=1\n");
 }
 
 #[test]
