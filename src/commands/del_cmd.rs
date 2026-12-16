@@ -1,6 +1,6 @@
 use crate::commands::{
-    adjust_env_key, get_env_file_arg, is_valid_env_key, remove_key_entries,
-    resign_env_file_if_signed,
+    FileKind, adjust_env_key, get_env_file_arg, remove_key_entries, resign_env_file_if_signed,
+    validate_key_name,
 };
 use clap::ArgMatches;
 use std::fs;
@@ -9,7 +9,7 @@ use std::path::Path;
 pub fn del_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let env_file = get_env_file_arg(command_matches, profile);
     // `remove_key_entries` handles both `.env` and `.properties`, see review #27
-    if !env_file.contains(".env") && !env_file.ends_with(".properties") {
+    if FileKind::of(&env_file) == FileKind::Other {
         eprintln!("Error: only .env and .properties files are supported");
         std::process::exit(1);
     }
@@ -45,14 +45,6 @@ pub fn del_command(command_matches: &ArgMatches, profile: &Option<String>) {
     } else {
         eprintln!("Key '{key}' not found in {env_file}");
         std::process::exit(1);
-    }
-}
-
-pub fn validate_key_name(key: &str, env_file: &str) -> bool {
-    if env_file.contains(".env") {
-        is_valid_env_key(key)
-    } else {
-        true
     }
 }
 

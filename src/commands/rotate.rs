@@ -3,9 +3,9 @@ use crate::commands::model::{KeyPair, get_signature, sign_and_update_env_file_co
 use crate::commands::{
     EcKeyPair, construct_env_file_header, dotenv_keys_files_for_env_file, get_env_file_arg,
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
-    get_public_key_name_for_file, is_env_file_name, is_public_key_name, is_walkable,
-    public_key_names_for_file, read_dotenv_file, read_public_key_from_file, trim_private_key,
-    write_env_file, write_key_pair, write_private_key_to_file,
+    get_public_key_name_for_file, is_env_file_name, is_properties_file, is_public_key_name,
+    is_walkable, public_key_names_for_file, read_dotenv_file, read_public_key_from_file,
+    trim_private_key, write_env_file, write_key_pair, write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -31,7 +31,7 @@ pub fn rotate_command(command_matches: &ArgMatches, profile: &Option<String>) {
 
 fn rotate_env_file(env_file: &str, profile: &Option<String>) -> Result<(), String> {
     let file_content = fs::read_to_string(env_file).map_err(|e| e.to_string())?;
-    let is_properties = env_file.ends_with(".properties");
+    let is_properties = is_properties_file(env_file);
     // raw (still encrypted) entries from the real parser, used to confirm what the line scanner finds
     let raw_entries = read_raw_entries(env_file).map_err(|e| e.to_string())?;
     let has_encrypted = raw_entries.iter().any(|(_, v)| v.starts_with("encrypted:"));
@@ -221,8 +221,7 @@ fn find_shared_key_users(
             let Some(name) = entry.file_name().to_str() else {
                 continue;
             };
-            if !entry.file_type().is_file()
-                || !(is_env_file_name(name) || name.ends_with(".properties"))
+            if !entry.file_type().is_file() || !(is_env_file_name(name) || is_properties_file(name))
             {
                 continue;
             }
@@ -270,7 +269,7 @@ fn warn_shared_key_users(env_file: &str, old_public_key: &str, keys_files: &[Pat
 fn read_raw_entries(
     env_file: &str,
 ) -> Result<HashSet<(String, String)>, Box<dyn std::error::Error>> {
-    if env_file.ends_with(".properties") {
+    if is_properties_file(env_file) {
         Ok(read_dotenv_file(env_file)?.into_iter().collect())
     } else {
         let mut entries = HashSet::new();

@@ -1,7 +1,9 @@
 use crate::commands::crypt_util::{
     decrypt_env_item, encrypt_env_item, sign_message, verify_signature, write_file_atomic,
 };
-use crate::commands::{get_dotenvx_home, is_public_key_name, public_key_names_for_file};
+use crate::commands::{
+    get_dotenvx_home, is_properties_file, is_public_key_name, public_key_names_for_file,
+};
 use anyhow::anyhow;
 use chrono::{DateTime, Local};
 use dotenvx_rs::common::get_profile_name_from_file;
@@ -428,7 +430,7 @@ pub fn read_env_entries(
     name: &str,
     content: &str,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
-    if name.ends_with(".properties") {
+    if is_properties_file(name) {
         let mut entries: HashMap<String, String> = HashMap::new();
         PropertiesIter::new(Cursor::new(content.as_bytes())).read_into(|key, value| {
             entries.insert(key, crate::commands::unquote_properties_value(value));

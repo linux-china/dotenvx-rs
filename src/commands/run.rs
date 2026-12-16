@@ -1,4 +1,4 @@
-use crate::commands::{default_dotenv_file, get_env_file_arg};
+use crate::commands::{default_dotenv_file, get_env_file_arg, is_properties_file};
 use clap::ArgMatches;
 use dotenvx_rs::dotenvx;
 use std::env;
@@ -65,10 +65,6 @@ fn run_env_file(matches: &ArgMatches, profile: &Option<String>) -> (String, bool
         return (default_dotenv_file(profile), is_explicit);
     }
     (env_file, is_explicit)
-}
-
-fn is_properties_file(env_file: &str) -> bool {
-    env_file.ends_with(".properties")
 }
 
 fn run_command_with_dotenvx(

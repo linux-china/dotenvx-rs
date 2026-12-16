@@ -2,9 +2,9 @@ use crate::commands::crypt_util::encrypt_env_item;
 use crate::commands::framework::detect_framework;
 use crate::commands::{
     adjust_env_key, create_env_file, dotenv_double_quote, get_env_file_arg,
-    get_or_create_public_key_for_file, get_public_key_for_file, is_plain_key, is_sensitive_key,
-    is_valid_env_key, line_ending_of, properties_escape, replace_key_entries,
-    resign_env_file_if_signed, shell_single_quote, update_env_file,
+    get_or_create_public_key_for_file, get_public_key_for_file, is_plain_key, is_properties_file,
+    is_sensitive_key, line_ending_of, properties_escape, replace_key_entries,
+    resign_env_file_if_signed, shell_single_quote, update_env_file, validate_key_name,
 };
 use arboard::Clipboard;
 use clap::ArgMatches;
@@ -164,7 +164,7 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
     } else {
         value
     };
-    let quoted_value = if env_file.ends_with(".properties") {
+    let quoted_value = if is_properties_file(&env_file) {
         properties_escape(&stored_value)
     } else {
         dotenv_double_quote(&stored_value)
@@ -217,14 +217,6 @@ fn encrypt_or_exit(public_key: &str, value: &str) -> String {
     }
 }
 
-pub fn validate_key_name(key: &str, env_file: &str) -> bool {
-    if env_file.contains(".env") {
-        is_valid_env_key(key)
-    } else {
-        true
-    }
-}
-
 fn adjust_pair_for_file(env_file: &str, pair: String) -> String {
     if env_file.ends_with(".xml") {
         format!("<!-- {pair} -->")
@@ -236,7 +228,7 @@ fn adjust_pair_for_file(env_file: &str, pair: String) -> String {
 }
 #[cfg(test)]
 mod tests {
-    use crate::commands::set_cmd::validate_key_name;
+    use crate::commands::validate_key_name;
     use crate::commands::{line_defines_key, properties_escape, replace_key_entries};
 
     #[test]

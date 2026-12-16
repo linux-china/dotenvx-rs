@@ -4,8 +4,9 @@ use crate::commands::{
     KeyPatterns, compile_key_patterns, construct_env_file_header, content_has_public_key_for_file,
     entry_line_count, get_env_file_arg, get_or_create_public_key_for_file,
     get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text, is_plain_key,
-    is_public_key_name, is_sensitive_key, line_ending_of, split_assignment, split_lines,
-    unquote_properties_value, update_env_file, with_line_ending, write_public_key_to_file,
+    is_properties_file, is_public_key_name, is_sensitive_key, line_ending_of, split_assignment,
+    split_lines, unquote_properties_value, update_env_file, with_line_ending,
+    write_public_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -173,7 +174,7 @@ fn encrypt_content(
     for (key, value) in entries {
         values.entry(key).or_default().push_back(value);
     }
-    let is_properties = env_file.ends_with(".properties");
+    let is_properties = is_properties_file(env_file);
     let (lines, raw_lines) = split_lines(file_content);
     let mut new_content = String::with_capacity(file_content.len());
     let mut is_changed = false;
@@ -272,7 +273,7 @@ pub fn encrypt_env_entries(
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     // in file order, duplicated keys included (review #15)
     let mut entries: Vec<(String, String)> = Vec::new();
-    if env_file.ends_with(".properties") {
+    if is_properties_file(env_file) {
         let f = File::open(env_file)?;
         let reader = BufReader::new(f);
         // `read_into` takes no fallible callback: keep the first encryption error (e.g. an invalid

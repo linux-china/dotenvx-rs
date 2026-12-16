@@ -4,9 +4,10 @@ use crate::commands::model::EnvFile;
 use crate::commands::{
     compile_key_patterns, dotenv_value_text, ending_of, entry_line_count, get_env_file_arg,
     get_private_key, get_private_key_for_file, get_private_key_for_public_key,
-    get_public_key_from_text_file, is_encrypted_value_text, is_public_key_name, is_remote_env_file,
-    properties_escape, public_key_names_for_file, read_content_from_dotenv_url,
-    resign_env_file_if_signed, split_assignment, split_lines, std_output, unquote_properties_value,
+    get_public_key_from_text_file, is_encrypted_value_text, is_properties_file, is_public_key_name,
+    is_remote_env_file, path_file_name, properties_escape, public_key_names_for_file,
+    read_content_from_dotenv_url, resign_env_file_if_signed, split_assignment, split_lines,
+    std_output, unquote_properties_value,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -57,7 +58,7 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             std::process::exit(1);
         }
         // decrypt normal text file if not .env or .properties file
-        if !file_name.starts_with(".env") && !file_name.ends_with(".properties") {
+        if !file_name.starts_with(".env") && !is_properties_file(&file_name) {
             if let Err(e) = decrypt_normal_text_file(&env_file) {
                 eprintln!("{}", format!("✘ {e}").red());
                 std::process::exit(1);
@@ -65,7 +66,7 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             return;
         }
     }
-    let is_properties = file_name.ends_with(".properties");
+    let is_properties = is_properties_file(&file_name);
     // read the content once: the remote file is fetched once, and the entries match the rewritten lines
     let file_content = match read_env_content(&env_file) {
         Ok(content) => content,
@@ -205,16 +206,7 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
 
 /// File name of a local path or the last path segment of a URL (query and fragment removed).
 fn env_file_name(env_file: &str) -> String {
-    let path = if is_remote_env_file(env_file) {
-        env_file.split(['?', '#']).next().unwrap_or(env_file)
-    } else {
-        env_file
-    };
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .to_string()
+    path_file_name(env_file).to_string()
 }
 
 pub(crate) fn read_env_content(env_file: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -250,7 +242,7 @@ pub fn read_env_items(
     env_file: &str,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let content = read_env_content(env_file)?;
-    parse_env_content(&content, env_file_name(env_file).ends_with(".properties"))
+    parse_env_content(&content, is_properties_file(env_file))
 }
 
 /// The entries of `env_file` as they are encrypted: `encrypted:` values are kept as they are, a
@@ -260,7 +252,7 @@ pub fn read_env_plaintexts(
     env_file: &str,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let content = read_env_content(env_file)?;
-    parse_env_plaintexts(&content, env_file_name(env_file).ends_with(".properties"))
+    parse_env_plaintexts(&content, is_properties_file(env_file))
 }
 
 /// [`read_env_plaintexts`] of the text of a single entry, `None` if it holds no assignment.
@@ -322,7 +314,7 @@ fn decrypt_env_plaintexts_ordered(
     env_file: &str,
     content: &str,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
-    let is_properties = env_file_name(env_file).ends_with(".properties");
+    let is_properties = is_properties_file(env_file);
     let items = parse_env_content_ordered(content, is_properties)?;
     if !items.iter().any(|(_, v)| v.starts_with("encrypted:")) {
         return Ok(items);

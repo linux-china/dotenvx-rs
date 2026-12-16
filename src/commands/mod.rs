@@ -45,6 +45,54 @@ pub fn file_name_of(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("{} is not a file path", path.display()))
 }
 
+/// The last component of a local path or of a remote URL (query and fragment removed).
+pub fn path_file_name(env_file: &str) -> &str {
+    let path = if is_remote_env_file(env_file) {
+        env_file.split(['?', '#']).next().unwrap_or(env_file)
+    } else {
+        env_file
+    };
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+}
+
+/// The kind of an env file, decided by its **file name** only, never by a substring of the
+/// whole path: `deploy/.environment/app.properties` is a `.properties` file (review B10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// `*.properties`: keys are kept as written and compared case-sensitively.
+    Properties,
+    /// `.env`, `.env.*`, `*.env`: keys must be valid environment variable names.
+    Dotenv,
+    /// Any other file (`.sh`, `.toml`, `.xml`, ...).
+    Other,
+}
+
+impl FileKind {
+    pub fn of(env_file: &str) -> FileKind {
+        let name = path_file_name(env_file);
+        if name.ends_with(".properties") {
+            FileKind::Properties
+        } else if name.starts_with(".env") || name.ends_with(".env") {
+            FileKind::Dotenv
+        } else {
+            FileKind::Other
+        }
+    }
+}
+
+pub fn is_properties_file(env_file: &str) -> bool {
+    FileKind::of(env_file) == FileKind::Properties
+}
+
+/// Whether `key` is an acceptable key name for `env_file`: dotenv files need a valid
+/// environment variable name, other files accept any key.
+pub fn validate_key_name(key: &str, env_file: &str) -> bool {
+    FileKind::of(env_file) != FileKind::Dotenv || is_valid_env_key(key)
+}
+
 pub mod crypt_util;
 pub mod decrypt;
 pub mod del_cmd;
@@ -297,7 +345,7 @@ pub fn read_dotenv_file<P: AsRef<Path>>(
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let mut entries: HashMap<String, String> = HashMap::new();
     let file_name = file_name_of(path.as_ref())?;
-    if file_name.ends_with(".properties") {
+    if is_properties_file(file_name) {
         let f = File::open(path)?;
         let reader = BufReader::new(f);
         PropertiesIter::new(reader).read_into(|key, value| {
@@ -790,7 +838,7 @@ pub fn create_env_file<P: AsRef<Path>>(
     let display = env_file.as_ref().display();
     let file_name = file_name_of(env_file.as_ref()).unwrap_or_else(|e| exit_with_error(e));
     let env_pub_key_name = get_public_key_name_for_file(file_name);
-    let header_text = if file_name.ends_with(".properties") && env_file.as_ref().exists() {
+    let header_text = if is_properties_file(file_name) && env_file.as_ref().exists() {
         let mut app_name: Option<String> = name.clone();
         let mut app_group: Option<String> = group.clone();
         let f = File::open(&env_file).or_exit(format!("failed to open {display}"));
@@ -852,7 +900,7 @@ pub fn create_env_file<P: AsRef<Path>>(
 pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &str) {
     let display = env_file.as_ref().display();
     let file_name = file_name_of(env_file.as_ref()).unwrap_or_else(|e| exit_with_error(e));
-    if (file_name.ends_with(".properties") || file_name.starts_with(".env"))
+    if (is_properties_file(file_name) || file_name.starts_with(".env"))
         && !content_has_public_key_for_file(content, file_name)
     {
         let header = construct_env_file_header(
@@ -914,7 +962,7 @@ fn strip_embedded_pair_prefix<'a>(env_file: &str, line: &'a str) -> &'a str {
 /// - 其他（dotenv）：与 `line_has_key` 一致，允许 `export ` 前缀和 `=` 两侧空白
 pub fn line_defines_key(env_file: &str, line: &str, key: &str) -> bool {
     let body = strip_embedded_pair_prefix(env_file, line);
-    if env_file.ends_with(".properties") {
+    if is_properties_file(env_file) {
         body.strip_prefix(key).is_some_and(|rest| {
             rest.is_empty() || rest.starts_with(['=', ':']) || rest.starts_with(char::is_whitespace)
         })
@@ -925,7 +973,7 @@ pub fn line_defines_key(env_file: &str, line: &str, key: &str) -> bool {
 
 /// 该行（去掉注释前缀后）是否以 `export ` 开头
 pub fn line_has_export_prefix(env_file: &str, line: &str) -> bool {
-    !env_file.ends_with(".properties")
+    !is_properties_file(env_file)
         && strip_embedded_pair_prefix(env_file, line).starts_with("export ")
 }
 
@@ -935,7 +983,7 @@ pub fn line_has_export_prefix(env_file: &str, line: &str) -> bool {
 ///
 /// `lines` 中的元素不应包含换行符。
 pub fn entry_line_count(env_file: &str, lines: &[&str], start: usize) -> usize {
-    if env_file.ends_with(".properties") {
+    if is_properties_file(env_file) {
         let ends_with_continuation = |line: &str| {
             line.trim_end_matches('\r')
                 .chars()
@@ -986,7 +1034,7 @@ pub fn entry_line_count(env_file: &str, lines: &[&str], start: usize) -> usize {
 /// dotenv lines need `=`, `.properties` lines accept `=`, `:` or whitespace as separator.
 /// Returns `None` for comments, empty lines and lines without a key.
 pub fn split_assignment<'a>(env_file: &str, line: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
-    let is_properties = env_file.ends_with(".properties");
+    let is_properties = is_properties_file(env_file);
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') || (is_properties && trimmed.starts_with('!'))
     {
@@ -1062,7 +1110,7 @@ pub fn ending_of(raw_line: &str) -> &str {
 /// of `KEY` (review §1.2).
 pub fn entry_span(env_file: &str, lines: &[&str], start: usize) -> usize {
     let body = strip_embedded_pair_prefix(env_file, lines[start]);
-    let is_entry = if env_file.ends_with(".properties") {
+    let is_entry = if is_properties_file(env_file) {
         // comments never continue, every other line may end with `\`
         !(body.is_empty() || body.starts_with('#') || body.starts_with('!'))
     } else {
@@ -1546,7 +1594,7 @@ pub fn is_public_key_included(file_content: &str) -> bool {
 
 pub fn get_public_key_name_for_file(env_file: &str) -> String {
     let public_key_name = get_public_key_name(&get_profile_name_from_file(env_file));
-    if env_file.ends_with(".properties") {
+    if is_properties_file(env_file) {
         properties_key_name(&public_key_name)
     } else {
         public_key_name
@@ -1557,7 +1605,7 @@ pub fn get_public_key_name_for_file(env_file: &str) -> String {
 /// name written before profile names were normalized (`DOTENV_PUBLIC_KEY_DEV.LOCAL`, review §1.2).
 pub fn public_key_names_for_file(env_file: &str) -> Vec<String> {
     let mut names = vec![get_public_key_name_for_file(env_file)];
-    if !env_file.ends_with(".properties")
+    if !is_properties_file(env_file)
         && let Some(legacy) =
             legacy_profile_key_name("DOTENV_PUBLIC_KEY", &get_profile_name_from_file(env_file))
     {
@@ -1595,7 +1643,7 @@ pub fn get_private_key_name_for_file(env_file: &str) -> String {
 }
 
 pub fn adjust_env_key(key: &str, env_file: &str) -> String {
-    if !env_file.contains(".properties") {
+    if !is_properties_file(env_file) {
         key.replace(['-', '.'], "_").to_uppercase()
     } else {
         key.to_string()
@@ -1638,7 +1686,7 @@ pub fn compile_key_patterns<'a>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let options = glob::MatchOptions {
-        case_sensitive: env_file.contains(".properties"),
+        case_sensitive: is_properties_file(env_file),
         ..glob::MatchOptions::new()
     };
     Ok(KeyPatterns { patterns, options })
@@ -1879,6 +1927,44 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_kind_is_decided_by_file_name_only() {
+        // review B10: a `.env` / `.properties` substring in a directory name does not count
+        assert_eq!(
+            FileKind::of("deploy/.environment/app.properties"),
+            FileKind::Properties
+        );
+        assert_eq!(
+            FileKind::of("config.properties.d/.env.prod"),
+            FileKind::Dotenv
+        );
+        assert_eq!(FileKind::of(".env"), FileKind::Dotenv);
+        assert_eq!(FileKind::of("app/.env.local"), FileKind::Dotenv);
+        assert_eq!(FileKind::of("prod.env"), FileKind::Dotenv);
+        assert_eq!(FileKind::of("a.properties"), FileKind::Properties);
+        assert_eq!(FileKind::of(".env.d/config.toml"), FileKind::Other);
+        assert_eq!(FileKind::of("x.properties.bak"), FileKind::Other);
+        assert_eq!(
+            FileKind::of("https://example.com/app.properties?token=.env"),
+            FileKind::Properties
+        );
+
+        let file = "deploy/.environment/app.properties";
+        assert!(validate_key_name("server.port", file));
+        assert_eq!(adjust_env_key("server.port", file), "server.port");
+        assert!(
+            compile_key_patterns([&"Server.*".to_string()], file)
+                .unwrap()
+                .options
+                .case_sensitive
+        );
+        assert!(!validate_key_name("server.port", ".env.d/.env"));
+        assert_eq!(
+            adjust_env_key("server.port", "app.properties.d/.env"),
+            "SERVER_PORT"
+        );
+    }
 
     #[test]
     fn test_read_dotenv_file_returns_parse_error() {
