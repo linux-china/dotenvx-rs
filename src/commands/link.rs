@@ -84,46 +84,109 @@ fn link_uv_python(command_name: &str) {
     }
 }
 
+/// Suffix of the name under which the venv's original `python` symlink is kept.
+const ORIGINAL_PYTHON_SUFFIX: &str = ".dotenvx-orig";
+
 /// Replaces a venv `python` symlink with a bash wrapper that loads `.env` via dotenvx
-/// before exec'ing the real interpreter.
+/// before exec'ing the interpreter.
+///
+/// The original symlink is kept (renamed to `python.dotenvx-orig`) and the wrapper
+/// execs that link rather than the resolved interpreter (review §1.3): CPython finds
+/// `pyvenv.cfg` relative to the executable path it was started from, so exec'ing the
+/// real interpreter (e.g. `/usr/bin/python3.12`) would leave the venv.
 ///
 /// Only symlinks are replaced: a regular file is either a wrapper generated earlier
 /// (left untouched, so the wrapper never ends up exec'ing itself) or something we
 /// don't recognize (refused).
 fn replace_python_with_wrapper(python_path: &Path) -> Result<LinkOutcome, String> {
     let display = python_path.display();
-    let metadata = std::fs::symlink_metadata(python_path)
+    let python_path = std::path::absolute(python_path)
+        .map_err(|e| format!("Failed to resolve {display}: {e}"))?;
+    let original_path = original_python_path(&python_path)?;
+    let metadata = std::fs::symlink_metadata(&python_path)
         .map_err(|e| format!("Failed to read {display}: {e}"))?;
     if !metadata.file_type().is_symlink() {
-        let is_wrapper = std::fs::read(python_path)
+        let is_wrapper = std::fs::read(&python_path)
             .map(|bytes| String::from_utf8_lossy(&bytes).contains(PYTHON_WRAPPER_MARKER))
             .unwrap_or(false);
-        return if is_wrapper {
-            Ok(LinkOutcome::AlreadyLinked)
-        } else {
-            Err(format!(
+        if !is_wrapper {
+            return Err(format!(
                 "{display} is not a symlink, refusing to replace it with a dotenvx wrapper"
-            ))
-        };
+            ));
+        }
+        let expected = python_wrapper_script(&original_path);
+        let current = std::fs::read_to_string(&python_path).unwrap_or_default();
+        if current == expected && std::fs::metadata(&original_path).is_ok() {
+            return Ok(LinkOutcome::AlreadyLinked);
+        }
+        // A wrapper from an older dotenvx that execs the resolved interpreter (and so
+        // leaves the venv): keep the original link if there is one, else point it at
+        // the venv's `python3`, then rewrite the wrapper.
+        if std::fs::symlink_metadata(&original_path).is_err() {
+            let bin_dir = python_path.parent().unwrap_or(Path::new("."));
+            if !bin_dir.join("python3").exists() {
+                return Err(format!(
+                    "{display} is an old dotenvx wrapper that leaves the venv and no python3 \
+                     was found next to it; recreate the venv and run `dotenvx link` again"
+                ));
+            }
+            symlink_file("python3", &original_path)
+                .map_err(|e| format!("Failed to create {}: {e}", original_path.display()))?;
+        }
+        write_python_wrapper(&python_path, &original_path)?;
+        return Ok(LinkOutcome::Replaced);
     }
-    let real_path = std::fs::canonicalize(python_path)
+    // the symlink must resolve, or the wrapper would exec a dangling link
+    std::fs::canonicalize(&python_path)
         .map_err(|e| format!("Failed to resolve symlink {display}: {e}"))?;
-    let python3_script = format!(
+    std::fs::rename(&python_path, &original_path).map_err(|e| {
+        format!(
+            "Failed to rename {display} to {}: {e}",
+            original_path.display()
+        )
+    })?;
+    if let Err(e) = write_python_wrapper(&python_path, &original_path) {
+        // put the original link back, so the venv keeps working
+        let _ = std::fs::remove_file(&python_path);
+        let _ = std::fs::rename(&original_path, &python_path);
+        return Err(e);
+    }
+    Ok(LinkOutcome::Replaced)
+}
+
+/// `<venv>/bin/python` -> `<venv>/bin/python.dotenvx-orig`
+fn original_python_path(python_path: &Path) -> Result<PathBuf, String> {
+    let file_name = python_path
+        .file_name()
+        .ok_or_else(|| format!("Invalid python path: {}", python_path.display()))?;
+    let mut original_name = file_name.to_os_string();
+    original_name.push(ORIGINAL_PYTHON_SUFFIX);
+    Ok(python_path.with_file_name(original_name))
+}
+
+fn python_wrapper_script(original_path: &Path) -> String {
+    format!(
         r#"#!/bin/bash
 {PYTHON_WRAPPER_MARKER}
 
 # load .env by dotenvx, nothing to load (and no error) without an env file
 eval "$( dotenvx decrypt --if-exists --stdout --format shell )"
-# Execute python3 command with arguments
+# Execute the venv's original python link (not the resolved interpreter), so the venv stays active
 exec {} "$@"
 "#,
-        shell_single_quote(&real_path.to_string_lossy())
-    );
-    std::fs::remove_file(python_path).map_err(|e| format!("Failed to remove {display}: {e}"))?;
-    std::fs::write(python_path, python3_script)
+        shell_single_quote(&original_path.to_string_lossy())
+    )
+}
+
+fn write_python_wrapper(python_path: &Path, original_path: &Path) -> Result<(), String> {
+    let display = python_path.display();
+    if std::fs::symlink_metadata(python_path).is_ok() {
+        std::fs::remove_file(python_path)
+            .map_err(|e| format!("Failed to remove {display}: {e}"))?;
+    }
+    std::fs::write(python_path, python_wrapper_script(original_path))
         .map_err(|e| format!("Failed to write {display}: {e}"))?;
-    set_executable(python_path).map_err(|e| format!("Failed to make {display} executable: {e}"))?;
-    Ok(LinkOutcome::Replaced)
+    set_executable(python_path).map_err(|e| format!("Failed to make {display} executable: {e}"))
 }
 
 #[cfg(unix)]
@@ -160,18 +223,55 @@ mod tests {
             replace_python_with_wrapper(&python),
             Ok(LinkOutcome::Replaced)
         );
+        let original = original_python_path(&python).unwrap();
         let first = std::fs::read_to_string(&python).unwrap();
         assert!(first.contains(PYTHON_WRAPPER_MARKER));
-        assert!(first.contains(&format!("exec '{}' \"$@\"", real.display())));
+        // execs the kept venv link, not the resolved interpreter (review §1.3)
+        assert!(first.contains(&format!("exec '{}' \"$@\"", original.display())));
+        assert!(!first.contains(&real.display().to_string()));
         assert!(
             first.contains(r#"eval "$( dotenvx decrypt --if-exists --stdout --format shell )""#)
         );
+        assert!(
+            std::fs::symlink_metadata(&original)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::canonicalize(&original).unwrap(), real);
 
         assert_eq!(
             replace_python_with_wrapper(&python),
             Ok(LinkOutcome::AlreadyLinked)
         );
         assert_eq!(std::fs::read_to_string(&python).unwrap(), first);
+        assert_eq!(std::fs::canonicalize(&original).unwrap(), real);
+    }
+
+    #[test]
+    fn test_link_upgrades_old_wrapper_that_execs_resolved_interpreter() {
+        let (_dir, python, real) = make_venv();
+        let bin = python.parent().unwrap();
+        symlink(&real, bin.join("python3")).unwrap();
+        std::fs::remove_file(&python).unwrap();
+        std::fs::write(
+            &python,
+            format!(
+                "#!/bin/bash\n{PYTHON_WRAPPER_MARKER}\nexec '{}' \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            replace_python_with_wrapper(&python),
+            Ok(LinkOutcome::Replaced)
+        );
+        let original = original_python_path(&python).unwrap();
+        assert_eq!(std::fs::read_link(&original).unwrap(), Path::new("python3"));
+        assert_eq!(
+            std::fs::read_to_string(&python).unwrap(),
+            python_wrapper_script(&original)
+        );
     }
 
     #[test]
@@ -194,5 +294,6 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+        assert!(std::fs::symlink_metadata(original_python_path(&python).unwrap()).is_err());
     }
 }

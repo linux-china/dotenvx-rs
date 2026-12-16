@@ -1031,6 +1031,51 @@ fn link_python_wrapper_is_quiet_without_env_file() {
     assert_eq!(stdout(&output).trim(), "TOKEN=s3cr3t ARGS=-c pass");
 }
 
+/// The python wrapper keeps the venv active: `sys.prefix` is still the venv (review §1.3).
+/// Skipped when `python3 -m venv` is not available.
+#[cfg(unix)]
+#[test]
+fn link_python_wrapper_keeps_venv_active() {
+    let sb = Sandbox::new();
+    let venv = sb.path("venv");
+    let created = Command::new("python3")
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .output();
+    if !matches!(&created, Ok(output) if output.status.success()) {
+        eprintln!("skipped: python3 -m venv is not available");
+        return;
+    }
+    let venv = fs::canonicalize(&venv).unwrap();
+    sb.ok(&["link", "venv/bin/python"]);
+
+    let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_dotenvx"))
+        .parent()
+        .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let sandbox_cmd = sb.command::<[&str; 0], &str>([]);
+    let mut wrapper = Command::new(venv.join("bin/python"));
+    for (key, value) in sandbox_cmd.get_envs() {
+        match value {
+            Some(value) => wrapper.env(key, value),
+            None => wrapper.env_remove(key),
+        };
+    }
+    let output = wrapper
+        .args(["-c", "import sys;print(sys.prefix)"])
+        .env("PATH", &path)
+        .current_dir(&sb.project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let prefix = fs::canonicalize(stdout(&output).trim()).unwrap();
+    assert_eq!(prefix, venv, "the wrapper must not leave the venv");
+}
+
 #[test]
 fn decrypt_in_place_and_to_stdout() {
     let sb = Sandbox::new();
