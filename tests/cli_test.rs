@@ -900,6 +900,29 @@ fn decrypt_properties_with_lone_quote_value_does_not_panic() {
     assert_eq!(json["quoted"], "demo");
 }
 
+/// review §2.3: `get` returns the same value for a quoted `.properties` entry before and after `encrypt`.
+#[test]
+fn encrypt_properties_quoted_value_keeps_get_result() {
+    let sb = Sandbox::new();
+    sb.write("application.properties", "db.password=\"secret\"\n");
+    let get_value = || {
+        let json = parse_json(&sb.ok(&[
+            "get",
+            "db.password",
+            "-f",
+            "application.properties",
+            "--format",
+            "json",
+        ]));
+        json["db.password"].clone()
+    };
+    assert_eq!(get_value(), "secret");
+    sb.ok(&["encrypt", "-f", "application.properties"]);
+    let content = sb.read("application.properties");
+    assert!(content.contains("db.password=encrypted:"), "{content}");
+    assert_eq!(get_value(), "secret");
+}
+
 #[test]
 fn decrypt_in_place_resigns_and_keeps_trailing_newline() {
     let sb = Sandbox::new();

@@ -5,7 +5,7 @@ use crate::commands::{
     entry_line_count, get_env_file_arg, get_or_create_public_key_for_file,
     get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text,
     is_public_key_name, is_sensitive_key, line_ending_of, split_assignment, split_lines,
-    update_env_file, with_line_ending, write_public_key_to_file,
+    unquote_properties_value, update_env_file, with_line_ending, write_public_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -268,6 +268,9 @@ pub fn encrypt_env_entries(
         let f = File::open(env_file)?;
         let reader = BufReader::new(f);
         PropertiesIter::new(reader).read_into(|key, value| {
+            // strip the surrounding quotes like the read side (`read_dotenv_file`), otherwise
+            // `db.password="secret"` would be encrypted as `"secret"` (review §2.3)
+            let value = unquote_properties_value(value);
             if !value.starts_with("encrypted:") {
                 // same (case-insensitive) rule as `set`, `sync` and `doctor`, see review #24
                 if is_sensitive_key(&key) {
@@ -404,6 +407,34 @@ mod tests {
             decrypt_env_item(&sk, &entries["DB_PASSWORD"]).unwrap(),
             "secret2"
         );
+    }
+
+    /// review §2.3: a quoted `.properties` value is encrypted without its quotes, the same value
+    /// `get` returns before encryption.
+    #[test]
+    fn test_encrypt_env_entries_properties_strips_quotes() {
+        let kp = EcKeyPair::generate();
+        let (pk, sk) = (kp.get_pk_hex(), kp.get_sk_hex());
+        let already = encrypt_env_item(&pk, "kept").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join("application.properties");
+        fs::write(
+            &env_file,
+            format!("db.password=\"secret\"\napi.token=\"\napp.secret=\"{already}\"\n"),
+        )
+        .unwrap();
+        let entries: HashMap<_, _> = encrypt_env_entries(env_file.to_str().unwrap(), &pk)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            decrypt_env_item(&sk, &entries["db.password"]).unwrap(),
+            "secret"
+        );
+        // a lone `"` is no quoted value and is kept as written
+        assert_eq!(decrypt_env_item(&sk, &entries["api.token"]).unwrap(), "\"");
+        // a quoted value that is already encrypted is not encrypted again
+        assert_eq!(entries["app.secret"], already);
     }
 
     fn decrypted_lines(sk: &str, lines: &[String]) -> Vec<String> {
