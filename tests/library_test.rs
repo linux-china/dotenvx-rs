@@ -265,3 +265,15 @@ fn from_path_does_not_load_half_the_file_when_decryption_fails() {
     assert!(env::var(format!("{upper}_SECRET")).is_err());
     assert!(env::var(format!("{upper}_PLAIN")).is_err());
 }
+
+#[test]
+fn from_path_reports_a_missing_file() {
+    // review §2.12: like `dotenvy::from_path`, a mistyped path is `Io(NotFound)`, not `Ok(())`
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join(".env.does-not-exist");
+    match from_path(&missing) {
+        Err(dotenvy::Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+        other => panic!("expected Io(NotFound), got {other:?}"),
+    }
+    assert!(dotenvx_rs::dotenvx::from_path_override(&missing).is_err());
+}

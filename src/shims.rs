@@ -167,11 +167,13 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
 }
 
 fn inject_gofr(profile: &Option<String>) {
-    if let Some(profile_name) = profile {
-        let dotenv_file = format!("configs/.env.{profile_name}");
+    let dotenv_file = match profile {
+        Some(profile_name) => format!("configs/.env.{profile_name}"),
+        None => "configs/.env".to_owned(),
+    };
+    // the file is optional: `from_path` reports a missing file (review §2.12), do not warn about it
+    if Path::new(&dotenv_file).exists() {
         warn_load_error(&dotenv_file, dotenvx_rs::from_path(&dotenv_file));
-    } else {
-        warn_load_error("configs/.env", dotenvx_rs::from_path("configs/.env"));
     }
     if let Ok(db_host) = env::var("DB_HOST") {
         let db_dialect = env::var("DB_DIALECT").unwrap_or("mysql".to_string());

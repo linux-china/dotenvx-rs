@@ -25,7 +25,11 @@ pub fn dotenv_entries() -> dotenvy::Result<HashMap<String, String>> {
     Ok(entries)
 }
 
-/// same as [`dotenv`]: find .env (or .env.{profile}) from current directory to root directory
+/// Same as [`dotenv`]: find .env (or .env.{profile}) from current directory to root directory.
+///
+/// **Not** like `dotenvy::dotenv_override`: this library always overrides existing environment
+/// variables (see the crate docs), so [`dotenv`] already overrides, and this function only exists
+/// for source compatibility with dotenvy.
 pub fn dotenv_override() -> dotenvy::Result<()> {
     dotenv()
 }
@@ -62,11 +66,20 @@ fn find_dotenv_file_from(dir: &Path, profile_name: Option<&str>) -> Option<PathB
     find_env_file_path(dir, &env_file)
 }
 
-/// load/decrypt env_file from a given path
+/// Load/decrypt `env_file` from the given path into the process environment.
+///
+/// Existing environment variables are overridden, like `dotenvy::from_path_override`.
+/// Like `dotenvy::from_path`, a missing file is an `Io(NotFound)` error (review §2.12);
+/// the path is used as is, parent directories are not searched.
 pub fn from_path<P: AsRef<Path>>(env_file: P) -> dotenvy::Result<()> {
     from_path_with_dotenvx(&env_file, true)
 }
 
+/// Same as [`from_path`].
+///
+/// **Not** like `dotenvy::from_path`/`dotenvy::from_path_override`: this library always overrides
+/// existing environment variables, so [`from_path`] already overrides, and this function only
+/// exists for source compatibility with dotenvy.
 pub fn from_path_override<P: AsRef<Path>>(env_file: P) -> dotenvy::Result<()> {
     from_path_with_dotenvx(&env_file, true)
 }
@@ -84,6 +97,10 @@ pub fn from_path_iter<P: AsRef<Path>>(env_file: P) -> dotenvy::Result<Vec<(Strin
     Ok(items)
 }
 
+/// Load/decrypt `filename` into the process environment and return its path.
+///
+/// Existing environment variables are overridden. A missing file is an `Io(NotFound)` error;
+/// unlike `dotenvy::from_filename`, parent directories are not searched.
 pub fn from_filename<P: AsRef<Path>>(filename: P) -> dotenvy::Result<PathBuf> {
     let path = filename.as_ref().to_path_buf();
     if !path.exists() {
@@ -95,6 +112,11 @@ pub fn from_filename<P: AsRef<Path>>(filename: P) -> dotenvy::Result<PathBuf> {
     Ok(path)
 }
 
+/// Same as [`from_filename`].
+///
+/// **Not** like `dotenvy::from_filename`/`dotenvy::from_filename_override`: this library always
+/// overrides existing environment variables, so [`from_filename`] already overrides, and this
+/// function only exists for source compatibility with dotenvy.
 pub fn from_filename_override<P: AsRef<Path>>(filename: P) -> dotenvy::Result<PathBuf> {
     let path = filename.as_ref().to_path_buf();
     if !path.exists() {
@@ -150,35 +172,33 @@ fn from_read_iter_with_env<R: Read>(
 }
 
 fn from_path_with_dotenvx<P: AsRef<Path>>(env_file: P, is_override: bool) -> dotenvy::Result<()> {
-    if env_file.as_ref().exists() {
-        // parse everything first: the private key is only needed when a value is encrypted, an
-        // `encrypted:` text in a comment or inside a plain value must not require one (review §1.4)
-        let entries =
-            dotenvy::from_filename_iter(&env_file)?.collect::<dotenvy::Result<Vec<_>>>()?;
-        let items = if entries
-            .iter()
-            .any(|(_, value)| value.starts_with("encrypted:"))
-        {
-            let public_key = get_public_key(&env_file);
-            let profile_name = profile_name_of_path(env_file.as_ref());
-            let private_key =
-                Ok(
-                    private_key_for_file(&public_key, &profile_name, env_file.as_ref())
-                        .map_err(private_key_not_found)?,
-                );
-            // decrypt everything before touching the environment:
-            // a failure must not leave it half loaded, like `from_read` (review §2.6)
-            let mut items = Vec::with_capacity(entries.len());
-            for (key, value) in entries {
-                items.push((key, check_and_decrypt(&private_key, &public_key, value)?));
-            }
-            items
-        } else {
-            entries
-        };
-        for (key, value) in items {
-            set_env_var(&key, value, is_override);
+    // a missing file is `Io(NotFound)`, like `dotenvy::from_path` (review §2.12);
+    // `from_path_iter`, not `from_filename_iter`: a relative path must not be searched in parent directories
+    // parse everything first: the private key is only needed when a value is encrypted, an
+    // `encrypted:` text in a comment or inside a plain value must not require one (review §1.4)
+    let entries = dotenvy::from_path_iter(&env_file)?.collect::<dotenvy::Result<Vec<_>>>()?;
+    let items = if entries
+        .iter()
+        .any(|(_, value)| value.starts_with("encrypted:"))
+    {
+        let public_key = get_public_key(&env_file);
+        let profile_name = profile_name_of_path(env_file.as_ref());
+        let private_key = Ok(
+            private_key_for_file(&public_key, &profile_name, env_file.as_ref())
+                .map_err(private_key_not_found)?,
+        );
+        // decrypt everything before touching the environment:
+        // a failure must not leave it half loaded, like `from_read` (review §2.6)
+        let mut items = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            items.push((key, check_and_decrypt(&private_key, &public_key, value)?));
         }
+        items
+    } else {
+        entries
+    };
+    for (key, value) in items {
+        set_env_var(&key, value, is_override);
     }
     Ok(())
 }
