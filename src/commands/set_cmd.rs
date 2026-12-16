@@ -248,6 +248,29 @@ mod tests {
     }
 
     #[test]
+    fn test_replace_preserves_line_endings() {
+        let make_pair = |_| "KEY=\"new\"".to_string();
+        // CRLF and the trailing newline are kept
+        let content = "A=1\r\nKEY=old\r\nB=2\r\n";
+        assert_eq!(
+            replace_key_entries(content, ".env", "KEY", make_pair),
+            Some("A=1\r\nKEY=\"new\"\r\nB=2\r\n".to_string())
+        );
+        // multi-line CRLF value: the new line takes the ending of the entry's last line
+        let content = "KEY=\"l1\r\nl2\"\r\nB=2\n";
+        assert_eq!(
+            replace_key_entries(content, ".env", "KEY", make_pair),
+            Some("KEY=\"new\"\r\nB=2\n".to_string())
+        );
+        // last line without a newline stays without one
+        let content = "A=1\nKEY=old";
+        assert_eq!(
+            replace_key_entries(content, ".env", "KEY", make_pair),
+            Some("A=1\nKEY=\"new\"".to_string())
+        );
+    }
+
+    #[test]
     fn test_replace_properties_continuation() {
         let content = "a.b=1\nkey = x\\\n  y\\\\\nc: 2";
         let replaced = replace_key_entries(content, "application.properties", "key", |_| {

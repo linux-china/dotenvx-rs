@@ -609,7 +609,10 @@ pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &
             &None,
             &None,
         );
-        let new_content = format!("{}\n{}\n", header.trim(), content.trim());
+        // 只去掉开头的空白，保留原有的行尾（CRLF）；没有末尾换行时补一个
+        let body = content.trim_start();
+        let newline = if body.is_empty() || body.ends_with('\n') { "" } else { "\n" };
+        let new_content = format!("{}\n{body}{newline}", header.trim());
         write_env_file(&env_file, new_content).unwrap();
     } else if content.ends_with("\n") {
         write_env_file(&env_file, content).unwrap();
@@ -783,6 +786,7 @@ pub fn remove_key_entries(content: &str, env_file: &str, key: &str) -> Option<St
 }
 
 /// 把 `content` 中所有定义了 `key` 的条目（包括多行值的续行）替换成 `make_pair(has_export)` 生成的行。
+/// 其余行原样保留（包括 CRLF 行尾和末尾换行）；新行沿用被替换条目最后一行的行尾。
 /// 没有找到 `key` 时返回 `None`。
 pub fn replace_key_entries(
     content: &str,
@@ -790,21 +794,28 @@ pub fn replace_key_entries(
     key: &str,
     make_pair: impl Fn(bool) -> String,
 ) -> Option<String> {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut new_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let raw_lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let lines: Vec<&str> = raw_lines
+        .iter()
+        .map(|l| l.trim_end_matches(['\r', '\n']))
+        .collect();
+    let mut new_content = String::with_capacity(content.len());
     let mut replaced = false;
     let mut i = 0;
     while i < lines.len() {
         if line_defines_key(env_file, lines[i], key) {
-            new_lines.push(make_pair(line_has_export_prefix(env_file, lines[i])));
-            i += entry_line_count(env_file, &lines, i);
+            let count = entry_line_count(env_file, &lines, i).max(1);
+            let last = raw_lines[(i + count).min(lines.len()) - 1];
+            new_content.push_str(&make_pair(line_has_export_prefix(env_file, lines[i])));
+            new_content.push_str(&last[last.trim_end_matches(['\r', '\n']).len()..]);
+            i += count;
             replaced = true;
         } else {
-            new_lines.push(lines[i].to_string());
+            new_content.push_str(raw_lines[i]);
             i += 1;
         }
     }
-    replaced.then(|| new_lines.join("\n"))
+    replaced.then_some(new_content)
 }
 
 /// Escape a value for a `.properties` file so that `java.util.Properties` (and Spring) read back `value`.
