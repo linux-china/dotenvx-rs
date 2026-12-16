@@ -1281,6 +1281,17 @@ fn diff_shows_values_across_profiles() {
 }
 
 #[test]
+fn diff_trims_spaces_in_key_list() {
+    let sb = Sandbox::new();
+    sb.ok(&["-p", "prod", "set", "API_TOKEN", "prod-token"]);
+    sb.ok(&["-p", "prod", "set", "--plain", "PORT", "443"]);
+    let out = sb.ok(&["diff", " api_token , port, ", "--format", "csv"]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "profile,API_TOKEN,PORT", "{out}");
+    assert!(lines.contains(&"prod,prod-token,443"), "{out}");
+}
+
+#[test]
 fn sync_creates_target_with_new_key_pair_then_adds_missing_keys() {
     let sb = Sandbox::new();
     sb.ok(&["set", "API_TOKEN", "s3cr3t"]);
