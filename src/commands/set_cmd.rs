@@ -107,9 +107,14 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let mut encrypt_mode = is_sensitive_key(&key);
     let mut env_file_content = String::new();
     if env_file_exists {
-        if let Ok(file_content) = fs::read_to_string(&env_file) {
-            env_file_content = file_content;
-        }
+        // a read failure must not be mistaken for an empty file, see review B9
+        env_file_content = match fs::read_to_string(&env_file) {
+            Ok(file_content) => file_content,
+            Err(e) => {
+                eprintln!("Error: failed to read {env_file}: {e}");
+                std::process::exit(1);
+            }
+        };
         // if encrypt_mode is false, check if the file contains any encrypted values
         if !encrypt_mode {
             encrypt_mode = env_file_content.contains("encrypted:");

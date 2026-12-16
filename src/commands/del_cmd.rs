@@ -26,9 +26,14 @@ pub fn del_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let env_file_exists = Path::new(&env_file).exists();
     let mut env_file_content = String::new();
     if env_file_exists {
-        if let Ok(file_content) = fs::read_to_string(&env_file) {
-            env_file_content = file_content;
-        }
+        // a read failure must not be mistaken for an empty file, see review B9
+        env_file_content = match fs::read_to_string(&env_file) {
+            Ok(file_content) => file_content,
+            Err(e) => {
+                eprintln!("Error: failed to read {env_file}: {e}");
+                std::process::exit(1);
+            }
+        };
     }
     if let Some(new_content) = remove_key_entries(&env_file_content, &env_file, &key) {
         if let Err(e) = crate::commands::write_env_file(&env_file, new_content) {
