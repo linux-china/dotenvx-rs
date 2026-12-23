@@ -134,8 +134,8 @@ pub fn home_dir_or_exit() -> PathBuf {
         .unwrap_or_else(|| exit_with_error("the home directory is unknown, set the HOME variable"))
 }
 
-/// A key whose name contains `_plain` (case-insensitive) is always kept in plaintext by
-/// `encrypt` and `set`, e.g. `HOST_PLAIN` or `db_plain` (review §3.4).
+/// A key whose name contains `_plain` (case-insensitive) is kept in plaintext by every command,
+/// e.g. `HOST_PLAIN` or `db_plain` (review §3.4), unless `set --encrypt` asks for encryption.
 pub fn is_plain_key(key_name: &str) -> bool {
     key_name.to_lowercase().contains("_plain")
 }
@@ -162,6 +162,12 @@ pub fn is_sensitive_key(key_name: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a plaintext value of this key should be encrypted because of the key name: the name is
+/// sensitive and does not opt out with `_plain`.
+pub fn should_encrypt(key_name: &str) -> bool {
+    is_sensitive_key(key_name) && !is_plain_key(key_name)
 }
 
 /// Private key of the public key in the global key store (falls back to the key store on a USB disk),
@@ -2916,7 +2922,18 @@ mod tests {
         }
     }
 
-    /// review §3.4: the `_plain` rule is case-insensitive, for `encrypt` and `set` alike.
+    #[test]
+    fn test_should_encrypt() {
+        for key in ["API_KEY", "db.password", "PLAINTEXT_KEY"] {
+            assert!(should_encrypt(key), "{key} should be encrypted");
+        }
+        // `_plain` wins over a sensitive name
+        for key in ["API_KEY_PLAIN", "db.password_plain", "HOST_PLAIN", "HOST"] {
+            assert!(!should_encrypt(key), "{key} should not be encrypted");
+        }
+    }
+
+    /// review §3.4: the `_plain` rule is case-insensitive.
     #[test]
     fn test_is_plain_key() {
         for key in ["HOST_PLAIN", "db_plain", "Url_Plain_Text"] {

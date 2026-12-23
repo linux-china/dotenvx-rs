@@ -4,7 +4,7 @@ use crate::commands::{
     KeyPatterns, compile_key_patterns, construct_env_file_header, content_has_public_key_for_file,
     entry_line_count, get_env_file_arg, get_or_create_public_key_for_file,
     get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text, is_plain_key,
-    is_properties_file, is_public_key_name, is_sensitive_key, line_ending_of, read_properties_file,
+    is_properties_file, is_public_key_name, line_ending_of, read_properties_file, should_encrypt,
     split_assignment, split_lines, unquote_properties_value, update_env_file, with_line_ending,
     write_public_key_to_file,
 };
@@ -276,7 +276,7 @@ pub fn encrypt_env_entries(
             // `db.password="secret"` would be encrypted as `"secret"` (review §2.3)
             let value = unquote_properties_value(value);
             // same (case-insensitive) rule as `set`, `sync` and `doctor`, see review #24
-            if !value.starts_with("encrypted:") && is_sensitive_key(&key) {
+            if !value.starts_with("encrypted:") && should_encrypt(&key) {
                 entries.push((key, encrypt_env_item(public_key, &value)?));
             } else {
                 entries.push((key, value));

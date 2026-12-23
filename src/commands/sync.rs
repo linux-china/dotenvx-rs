@@ -5,9 +5,9 @@ use crate::commands::model::KeyPair;
 use crate::commands::{
     construct_env_file_header, dotenv_value_text, entry_line_count, get_dotenvx_home,
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
-    get_public_key_name_for_file, is_properties_file, is_public_key_name, is_sensitive_key,
-    keys_file_for_env_file, line_ending_of, private_key_exists_in_file, properties_escape,
-    resign_env_file_if_signed, split_assignment, write_key_pair, write_private_key_to_file,
+    get_public_key_name_for_file, is_properties_file, is_public_key_name, keys_file_for_env_file,
+    line_ending_of, private_key_exists_in_file, properties_escape, resign_env_file_if_signed,
+    should_encrypt, split_assignment, write_key_pair, write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
@@ -94,8 +94,8 @@ pub fn sync_command(command_matches: &ArgMatches) {
 }
 
 /// Create `target` from `source` with a new key pair: every value that is encrypted in `source`
-/// (and every plain sensitive value) is encrypted with the new public key, other lines are kept
-/// verbatim, `export` prefixes and multi-line values included (review 1.2).
+/// (and every plain value of a [`should_encrypt`] key) is encrypted with the new public key, other
+/// lines are kept verbatim, `export` prefixes and multi-line values included (review 1.2).
 fn sync_to_new_target(source: &str, target: &str) {
     // lines are copied verbatim, so `a.b: v` would end up in a dotenv file (review §3.4)
     let is_properties = is_properties_file(source);
@@ -145,7 +145,7 @@ fn sync_to_new_target(source: &str, target: &str) {
                 let raw_value = parse_env_entry_plaintext(&entry_text, is_properties);
                 let needs_encryption = raw_value
                     .as_deref()
-                    .is_some_and(|v| v.starts_with("encrypted:") || is_sensitive_key(key));
+                    .is_some_and(|v| v.starts_with("encrypted:") || should_encrypt(key));
                 if let (true, Some(raw_value)) = (needs_encryption, raw_value) {
                     let value = plain_value(key, &raw_value, private_key.as_deref());
                     let encrypted = encrypt_or_fail(&new_public_key, key, &value);
@@ -289,7 +289,7 @@ fn sync_to_existing_target(source: &str, target: &str) {
     for key in &absent_keys {
         let raw_value = &source_items[key];
         let value = plain_value(key, raw_value, private_key.as_deref());
-        let needs_encryption = raw_value.starts_with("encrypted:") || is_sensitive_key(key);
+        let needs_encryption = raw_value.starts_with("encrypted:") || should_encrypt(key);
         let stored_value = if needs_encryption && !target_public_key.is_empty() {
             encrypt_or_fail(&target_public_key, key, &value)
         } else {

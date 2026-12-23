@@ -991,6 +991,28 @@ fn encrypt_properties_keeps_plain_values_and_separators() {
     );
 }
 
+/// `_plain` keys stay in plaintext in `.properties` too, like in `.env` files
+#[test]
+fn encrypt_properties_skips_plain_keys() {
+    let sb = Sandbox::new();
+    sb.write(
+        "application.properties",
+        "db.password=secret1\ndb.password_plain=demo\nAPI_KEY_PLAIN: visible\n",
+    );
+    for args in [
+        &["encrypt"][..],
+        // the same as in `.env`: `--keys` does not override the rule
+        &["encrypt", "--keys", "db.password_plain"],
+    ] {
+        sb.ok(args);
+        let content = sb.read("application.properties");
+        assert!(content.contains("db.password=encrypted:"), "{content}");
+        for kept in ["db.password_plain=demo", "API_KEY_PLAIN: visible"] {
+            assert!(content.lines().any(|l| l == kept), "{args:?}: {content}");
+        }
+    }
+}
+
 #[test]
 fn encrypt_only_selected_keys() {
     let sb = Sandbox::new();
@@ -2050,6 +2072,47 @@ fn sync_keeps_encrypted_values_encrypted_in_existing_target() {
     );
 }
 
+/// A `_plain` key is copied in plaintext, unless its value is encrypted in the source
+#[test]
+fn sync_keeps_plain_keys_in_plaintext() {
+    for (source, new_target, old_target, [secret, plain, forced]) in [
+        (
+            ".env",
+            ".env.test",
+            ".env.prod",
+            ["API_KEY", "API_KEY_PLAIN", "DB_PASSWORD_PLAIN"],
+        ),
+        (
+            "application.properties",
+            "application-test.properties",
+            "application-prod.properties",
+            ["api.key", "api.key_plain", "db.password_plain"],
+        ),
+    ] {
+        let sb = Sandbox::new();
+        sb.write(source, &format!("{secret}=s3cr3t\n{plain}=visible\n"));
+        sb.ok(&["set", "-f", source, "--encrypt", forced, "hidden"]);
+        // creates the target with its own public key
+        sb.ok(&["set", "-f", old_target, "b_token", "x"]);
+        for target in [new_target, old_target] {
+            sb.ok(&["sync", source, target]);
+            let content = sb.read(target);
+            assert_eq!(
+                raw_value(&content, plain).as_deref(),
+                Some("visible"),
+                "{target}: {content}"
+            );
+            for (key, value) in [(secret, "s3cr3t"), (forced, "hidden")] {
+                assert!(
+                    raw_value(&content, key).unwrap().starts_with("encrypted:"),
+                    "{target}: {content}"
+                );
+                assert!(sb.ok(&["get", "-f", target, key]).contains(value));
+            }
+        }
+    }
+}
+
 #[test]
 fn sync_refuses_encrypted_values_when_target_has_no_public_key() {
     let sb = Sandbox::new();
@@ -2512,6 +2575,21 @@ fn doctor_warns_about_plain_sensitive_values_and_adds_metadata() {
     let content = sb.read(".env");
     assert!(content.starts_with("# ---\n# uuid: "), "{content}");
     assert!(content.contains("DB_PASSWORD=plain"), "{content}");
+}
+
+#[test]
+fn doctor_accepts_plain_keys() {
+    let pk = public_key_of(&"11".repeat(32));
+    let sb = Sandbox::new();
+    sb.write(
+        ".env",
+        &format!("DOTENV_PUBLIC_KEY=\"{pk}\"\nAPI_KEY_PLAIN=visible\nAPI_KEY=plain\n"),
+    );
+    let output = sb.run(&["doctor"]);
+    let err = stderr(&output);
+    assert!(output.status.success(), "{err}");
+    assert!(err.contains("Sensitive key 'API_KEY'"), "{err}");
+    assert!(!err.contains("_PLAIN"), "{err}");
 }
 
 #[test]

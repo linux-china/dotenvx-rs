@@ -3,7 +3,7 @@ use crate::commands::linter::lint;
 use crate::commands::model::{extract_front_matter, get_signature};
 use crate::commands::{
     OrExit, entry_span, get_dotenvx_home, get_public_key_name_for_file, is_encrypted_value_text,
-    is_sensitive_key, line_ending_of, list_env_files, split_assignment, split_lines,
+    line_ending_of, list_env_files, should_encrypt, split_assignment, split_lines,
     with_line_ending, write_env_file,
 };
 use clap::ArgMatches;
@@ -100,7 +100,7 @@ fn check_env_content(file_name: &str, content: &str) -> EnvCheckReport {
                     ));
                 }
                 report.public_key_found = true;
-            } else if !is_encrypted_value_text(value_text) && is_sensitive_key(key) {
+            } else if !is_encrypted_value_text(value_text) && should_encrypt(key) {
                 report.key_warnings.push(format!(
                     "Warning: Sensitive key '{}' in {file_name} has a plain value.",
                     key.to_uppercase()
