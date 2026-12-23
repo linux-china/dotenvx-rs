@@ -1179,7 +1179,7 @@ fn link_python_wrapper_is_quiet_without_env_file() {
     let sb = Sandbox::new();
     sb.write(
         "real-python",
-        "#!/bin/sh\necho \"TOKEN=${API_TOKEN:-unset} ARGS=$*\"\n",
+        "#!/bin/sh\necho \"TOKEN=${API_TOKEN:-unset} ARGS=$*${AUTH:+ AUTH=$AUTH}\"\n",
     );
     fs::set_permissions(sb.path("real-python"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir_all(sb.path(".venv/bin")).unwrap();
@@ -1222,6 +1222,18 @@ fn link_python_wrapper_is_quiet_without_env_file() {
     let output = run_python();
     assert_eq!(stderr(&output), "");
     assert_eq!(stdout(&output).trim(), "TOKEN=s3cr3t ARGS=-c pass");
+
+    // references are expanded, like `run` does
+    sb.write(
+        ".env",
+        &format!("{}AUTH=\"Bearer ${{API_TOKEN}}\"\n", sb.read(".env")),
+    );
+    let output = run_python();
+    assert_eq!(stderr(&output), "");
+    assert_eq!(
+        stdout(&output).trim(),
+        "TOKEN=s3cr3t ARGS=-c pass AUTH=Bearer s3cr3t"
+    );
 }
 
 /// The python wrapper keeps the venv active: `sys.prefix` is still the venv (review §1.3).
@@ -1693,6 +1705,174 @@ fn run_expands_references_to_encrypted_values_with_plaintext() {
     assert_eq!(out, "postgres://u:hunter2@host/db|[hunter2]|${DB_PASSWORD}");
 }
 
+/// `--format shell` is for loading, so `eval` sets the values that `run` injects: `$VAR`
+/// references are expanded, whether the values are plain or encrypted. The other formats show the
+/// values as written.
+#[test]
+fn shell_format_expands_references_like_run() {
+    let sb = Sandbox::new();
+    sb.ok(&["init"]);
+    // a literal: its own `$` is never expanded, also when it is referenced
+    sb.ok(&["set", "DB_PASSWORD", "hun$ter2"]);
+    let content = format!(
+        "{}BASE=/opt\nBIN=$BASE/bin\nURL=\"postgres://u:${{DB_PASSWORD}}@h/db\"\nLIT='$BASE'\n\
+         ESC=pa\\$word\nOS=${{OUTER_VAR}}/x\nBASE=/srv\nLAST=$BASE # note\n",
+        sb.read(".env")
+    );
+    sb.write(".env", &content);
+    let script =
+        r#"printf '%s|%s|%s|%s|%s|%s|%s' "$BASE" "$BIN" "$URL" "$LIT" "$ESC" "$OS" "$LAST""#;
+    let expected = "/srv|/opt/bin|postgres://u:hun$ter2@h/db|$BASE|pa$word|outer/x|/srv";
+    let dotenvx = |args: &[&str]| {
+        let output = sb.command(args).env("OUTER_VAR", "outer").output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        stdout(&output)
+    };
+    let eval = |exports: &str| {
+        let output = Command::new("sh")
+            .args(["-c", &format!("eval \"$1\"; {script}"), "sh", exports])
+            .output()
+            .unwrap();
+        stdout(&output)
+    };
+    for state in ["plain", "encrypted"] {
+        if state == "encrypted" {
+            sb.ok(&["encrypt"]);
+            assert!(!sb.read(".env").contains("$BASE"), "{}", sb.read(".env"));
+        }
+        assert_eq!(dotenvx(&["run", "--", "sh", "-c", script]), expected);
+        for args in [
+            &["decrypt", "--stdout", "--format", "shell"][..],
+            &["get", "--format", "shell"],
+        ] {
+            assert_eq!(eval(&dotenvx(args)), expected, "{state}: {args:?}");
+        }
+        for (key, value) in [("BIN", "/opt/bin"), ("LIT", "$BASE"), ("OS", "outer/x")] {
+            assert_eq!(
+                dotenvx(&["get", key, "--format", "shell"]).trim(),
+                format!("export {key}='{value}'"),
+                "{state}"
+            );
+        }
+        // the referenced key does not have to be selected
+        let only = parse_exports(&dotenvx(&["decrypt", "--keys", "BIN", "--format", "shell"]));
+        assert_eq!(only.len(), 1, "{state}: {only:?}");
+        assert_eq!(only["BIN"], "/opt/bin", "{state}");
+        // as written in the other formats
+        for args in [
+            &["decrypt", "--format", "json"][..],
+            &["decrypt", "--dump", "--format", "shell"],
+            &["get", "--format", "json"],
+        ] {
+            assert_eq!(
+                parse_json(&dotenvx(args))["BIN"],
+                "$BASE/bin",
+                "{state}: {args:?}"
+            );
+        }
+        assert_eq!(
+            dotenvx(&["get", "BIN", "--format", "raw"]).trim(),
+            "$BASE/bin"
+        );
+    }
+}
+
+/// The private key is the one the CLI finds, for this file or a remote one, and `get KEY` of a
+/// plain value without references still needs no private key.
+#[test]
+fn shell_format_finds_the_private_key_like_the_other_formats() {
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(
+        ".env",
+        "API_TOKEN=s3cr3t\nPORT=8080\nURL=http://h:$PORT/${API}\n",
+    );
+    sb.ok(&["encrypt", "--keys", "API_TOKEN"]);
+    // the public key of another profile comes first
+    let content = format!(
+        "DOTENV_PUBLIC_KEY_PROD=\"{}\"\n{}PRICE='$5'\n",
+        public_key_of(&"11".repeat(32)),
+        sb.read(".env")
+    );
+    sb.write(".env", &content);
+    let private_key = raw_value(&sb.read(".env.keys"), "DOTENV_PRIVATE_KEY").unwrap();
+    let shell = parse_exports(&sb.ok(&["decrypt", "--format", "shell"]));
+    assert_eq!(shell["API_TOKEN"], "s3cr3t");
+    assert_eq!(shell["URL"], "http://h:8080/");
+
+    let other = Sandbox::new();
+    let url = format!("{}/.env", serve_http(content.clone()));
+    for args in [
+        &["decrypt", "-f", &url, "--format", "shell"][..],
+        &["get", "-f", &url, "--format", "shell"],
+        &["get", "URL", "-f", &url, "--format", "shell"],
+    ] {
+        let output = other
+            .command(args)
+            .env("DOTENV_PRIVATE_KEY", &private_key)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert_eq!(parse_exports(&stdout(&output))["URL"], "http://h:8080/");
+    }
+
+    // no private key at all
+    other.write(".env", &content);
+    for (key, line) in [
+        ("PORT", "export PORT='8080'"),
+        ("PRICE", "export PRICE='$5'"),
+    ] {
+        assert_eq!(other.ok(&["get", key, "--format", "shell"]).trim(), line);
+    }
+}
+
+/// A value that `run` can't load is an error that names the key, without its value; the `${...}` of
+/// a `.properties` file belong to its framework and are kept.
+#[test]
+fn shell_format_reports_values_that_cannot_be_expanded() {
+    let sb = Sandbox::new();
+    sb.write("bad.env", "PORT=1\nDB_PASSWORD=\"pa$word\"\n");
+    assert!(
+        !sb.run(&["run", "-f", "bad.env", "--", "true"])
+            .status
+            .success()
+    );
+    for args in [
+        &["decrypt", "-f", "bad.env", "--format", "shell"][..],
+        &["get", "-f", "bad.env", "--format", "shell"],
+        &["get", "DB_PASSWORD", "-f", "bad.env", "--format", "shell"],
+    ] {
+        let output = sb.run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+        let err = stderr(&output);
+        assert!(err.contains("`DB_PASSWORD`"), "{args:?}: {err}");
+        assert!(!err.contains("pa$word"), "{args:?}: {err}");
+    }
+    assert_eq!(
+        sb.ok(&["get", "PORT", "-f", "bad.env", "--format", "shell"])
+            .trim(),
+        "export PORT='1'"
+    );
+
+    sb.write("app.properties", "app_dir=${user.home}/x\n");
+    for args in [
+        &["decrypt", "-f", "app.properties", "--format", "shell"][..],
+        &["get", "-f", "app.properties", "--format", "shell"],
+        &[
+            "get",
+            "app_dir",
+            "-f",
+            "app.properties",
+            "--format",
+            "shell",
+        ],
+    ] {
+        let shell = parse_exports(&sb.ok(args));
+        assert_eq!(shell["app_dir"], "${user.home}/x", "{args:?}");
+    }
+}
+
 #[test]
 fn run_with_env_file_and_profile() {
     let sb = Sandbox::new();
@@ -1966,6 +2146,105 @@ fn rotate_keeps_public_keys_of_other_profiles() {
     assert_ne!(new_public_key, dev);
     assert_ne!(new_public_key, prod);
     assert!(after.ends_with(&content), "{after}");
+}
+
+/// Wrap the ciphertext of `key` in `file` over several lines, joined with `separator`.
+fn wrap_ciphertext(sb: &Sandbox, file: &str, key: &str, separator: &str) {
+    let content = sb.read(file);
+    let line = content
+        .lines()
+        .find(|l| l.starts_with(&format!("{key}=")))
+        .unwrap();
+    let (head, tail) = line.split_at(key.len() + 40);
+    let (middle, tail) = tail.split_at(60);
+    let wrapped = [head, middle, tail].join(separator);
+    sb.write(file, &content.replacen(line, &wrapped, 1));
+}
+
+#[test]
+fn rotate_wrapped_ciphertext_next_to_duplicated_ones() {
+    // the duplicated line made up for the wrapped value in the count of re-encrypted values:
+    // `rotate` reported success and `WRAPPED` could not be decrypted anymore
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(".env", "API_TOKEN=tok\nWRAPPED=secret # note\nLAST=1\n");
+    sb.ok(&["encrypt"]);
+    let content = sb.read(".env");
+    let line = content
+        .lines()
+        .find(|l| l.starts_with("API_TOKEN="))
+        .unwrap();
+    sb.write(".env", &format!("{content}{line}\n"));
+    wrap_ciphertext(&sb, ".env", "WRAPPED", "\n");
+    let before = sb.read(".env");
+    assert_eq!(sb.ok(&["get", "WRAPPED"]).trim(), r#"WRAPPED="secret""#);
+
+    let out = sb.ok(&["rotate"]);
+    assert!(out.contains("4 encrypted value(s)"), "{out}");
+    for (key, value) in [("API_TOKEN", "tok"), ("WRAPPED", "secret"), ("LAST", "1")] {
+        assert_eq!(
+            sb.ok(&["get", key]).trim(),
+            format!("{key}=\"{value}\""),
+            "{key}"
+        );
+    }
+    // the wrapped value is a single line now, with its comment
+    let after = sb.read(".env");
+    assert_eq!(after.lines().count(), before.lines().count() - 2);
+    let wrapped = after.lines().find(|l| l.starts_with("WRAPPED=")).unwrap();
+    assert!(wrapped.ends_with("\" # note"), "{wrapped}");
+    assert_eq!(after.matches("\nAPI_TOKEN=").count(), 2, "{after}");
+}
+
+#[test]
+fn rotate_wrapped_ciphertext_keeps_crlf_and_signature() {
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(".env", "export WRAPPED=secret\r\nHOST_PLAIN=localhost\r\n");
+    sb.ok(&["encrypt"]);
+    wrap_ciphertext(&sb, ".env", "export WRAPPED", "\r\n");
+    sb.ok(&["encrypt", "--sign"]);
+
+    sb.ok(&["rotate"]);
+    sb.ok(&["verify"]);
+    assert_eq!(sb.ok(&["get", "WRAPPED"]).trim(), r#"WRAPPED="secret""#);
+    let after = sb.read(".env");
+    assert_eq!(after.matches('\n').count(), after.matches("\r\n").count());
+    assert!(after.contains("\r\nexport WRAPPED=\"encrypted:"), "{after}");
+    assert!(after.contains("\r\nHOST_PLAIN=localhost\r\n"), "{after}");
+}
+
+#[test]
+fn rotate_wrapped_ciphertext_of_properties() {
+    let sb = Sandbox::new();
+    let file = "application.properties";
+    sb.write(".env.keys", "");
+    sb.write(file, "db.password=secret\nserver.port: 8080\n");
+    sb.ok(&["encrypt", "-f", file]);
+    wrap_ciphertext(&sb, file, "db.password", "\\\n    ");
+    let get = |key: &str| sb.ok(&["get", "-f", file, key]).trim().to_string();
+    assert_eq!(get("db.password"), r#"db.password="secret""#);
+
+    sb.ok(&["rotate", "-f", file]);
+    assert_eq!(get("db.password"), r#"db.password="secret""#);
+    let after = sb.read(file);
+    assert!(!after.contains('\\'), "{after}");
+    assert!(after.ends_with("\nserver.port: 8080\n"), "{after}");
+}
+
+#[test]
+fn rotate_properties_with_duplicated_keys() {
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(
+        "application.properties",
+        "db.password=one\ndb.password=two\n",
+    );
+    sb.ok(&["encrypt", "-f", "application.properties"]);
+    sb.ok(&["rotate", "-f", "application.properties"]);
+    let out = sb.ok(&["decrypt", "-f", "application.properties", "--stdout"]);
+    assert!(out.contains("db.password=one"), "{out}");
+    assert!(out.contains("db.password=two"), "{out}");
 }
 
 #[test]

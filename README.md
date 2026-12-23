@@ -132,13 +132,18 @@ In dotenvx, three profile styles are supported:
 
 ### How does CLI find a private key?
 
-The CLI looks for the private key in the following order:
+The CLI reads the public key from the `.env` or `properties` file first, and then looks for the private key in the
+following order:
 
-- Check the `.env` or `properties` file to find the public key.
-- Find the private key from global `$HOME/.dotenvx/.env.keys.json` file.
-- If not found, find from `.env.keys` file in the current directory and parent directories recursively, and
-  `$HOME/.env.keys` will be checked as well.
-- Find from `DOTENV_PRIVATE_KEY` or `DOTENV_PRIVATE_KEY_PROFILE_NAME` environment variable
+1. `DOTENV_PRIVATE_KEY` environment variable, or `DOTENV_PRIVATE_KEY_PROFILE_NAME` if a profile is used, such as
+   `DOTENV_PRIVATE_KEY_PROD`.
+2. `.env.keys` file in the directory of the env file and its parent directories, then in the current directory and its
+   parent directories, and `$HOME/.env.keys` will be checked as well.
+3. Global `$HOME/.dotenvx/.env.keys.json` file, then the key store on a USB disk.
+4. `DOTENV_PRIVATE_KEY` environment variable as the last resort if a profile is used.
+
+A private key that does not match the public key is skipped, and the lookup goes on with the next one. If the file has no
+public key, only steps 1 and 2 are used, because the global key store is indexed by public key.
 
 If you want to use a unified private key for different environments, and you can use the following environment
 variables:
@@ -180,6 +185,9 @@ You can use the `dotenvx decrypt --export` command to decrypt the dotenv file an
 - `eval $( dotenvx decrypt --stdout --format shell )` command will decrypt a dotenv file and export the variables to the
   current shell.
 - `eval $( dotenvx get key --format shell )` command will export key's value from .env as environment variable.
+
+With `--format shell`, `$VAR` and `${VAR}` references in the values are expanded, like `dotenvx run` does. The other
+formats print the values as written.
 
 **Tips**: if you use [direnv](https://direnv.net/), and you can add `eval $( dotenvx decrypt --stdout --format shell )`
 to the `.envrc` file to automatically load .env as the environment variables when you enter the directory.
