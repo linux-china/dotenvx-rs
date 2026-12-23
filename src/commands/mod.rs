@@ -1487,8 +1487,8 @@ pub fn write_private_key_to_file<P: AsRef<Path>>(
             format!("✔ {file_name} file created with the private key({private_key_short}...)")
                 .green()
         );
-        // update the ignore files next to the keys file (e.g. `$HOME` for `g_` profiles),
-        // not the current directory (review #26)
+        // update the ignore files next to the keys file (e.g. `$HOME` for `g_` profiles), not the
+        // current directory (review #26), or the `.gitignore` at the root of the repository
         let keys_dir = env_keys_file
             .as_ref()
             .parent()
@@ -1866,42 +1866,86 @@ fn append_ignore_entry(content: &str, file_name: &str) -> Option<String> {
 
 /// Add `file_name` to the `.gitignore`/`.dockerignore`/`.aiignore` files in `dir`.
 ///
-/// A `.gitignore` is created only when `dir` is a git work tree root (`dir/.git` exists).
+/// A `.gitignore` is created only when `dir` is a git work tree root (`dir/.git` exists). If `dir`
+/// is below the root and has no `.gitignore` of its own, the one at the root is updated or created,
+/// otherwise `svc/.env.keys` would show up as untracked and could be committed.
 /// Failures are reported as warnings and never abort the caller (review #26).
 pub fn append_to_ignores(dir: &Path, file_name: &str) {
+    let mut ignored_by_git = false;
     for ignore_file in [".gitignore", ".dockerignore", ".aiignore"] {
         let path = dir.join(ignore_file);
-        let content = if path.exists() {
-            match fs::read_to_string(&path) {
-                Ok(content) => content,
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        format!("⚠ failed to read {}: {e}", path.display()).yellow()
-                    );
-                    continue;
-                }
+        let is_gitignore = ignore_file == ".gitignore";
+        if path.exists() || (is_gitignore && dir.join(".git").exists()) {
+            let ignored = append_to_ignore_file(&path, file_name);
+            ignored_by_git |= is_gitignore && ignored;
+        }
+    }
+    if !ignored_by_git && let Some(path) = find_parent_gitignore(dir, file_name) {
+        append_to_ignore_file(&path, file_name);
+    }
+}
+
+/// The `.gitignore` above `dir` that has to ignore `dir/file_name`: the closest one that already
+/// lists `file_name` (a pattern without `/` matches in all subdirectories), otherwise the one at the
+/// root of the git work tree, which may not exist yet. `None` if `dir` is the root itself or not in
+/// a work tree.
+fn find_parent_gitignore(dir: &Path, file_name: &str) -> Option<PathBuf> {
+    // `dir` may be relative (`.`, `../svc`) or a symlink, git goes by the real location
+    let dir = fs::canonicalize(dir).ok()?;
+    // `.git` is a file in submodules and linked work trees
+    let root = dir.ancestors().find(|d| d.join(".git").exists())?;
+    if root == dir {
+        return None;
+    }
+    dir.ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(root))
+        .map(|d| d.join(".gitignore"))
+        .find(|path| {
+            fs::read_to_string(path)
+                .is_ok_and(|content| append_ignore_entry(&content, file_name).is_none())
+        })
+        .or_else(|| Some(root.join(".gitignore")))
+}
+
+/// Add `file_name` to the ignore file `path`, which is created if it doesn't exist. Returns whether
+/// the file lists `file_name` now, a failure is reported as a warning.
+fn append_to_ignore_file(path: &Path, file_name: &str) -> bool {
+    let content = if path.exists() {
+        match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    format!("⚠ failed to read {}: {e}", path.display()).yellow()
+                );
+                return false;
             }
-        } else if ignore_file == ".gitignore" && dir.join(".git").exists() {
-            String::new()
-        } else {
-            continue;
-        };
-        match append_ignore_entry(&content, file_name) {
-            Some(new_content) => match fs::write(&path, new_content) {
-                Ok(()) => println!(
-                    "{}",
-                    format!("✔ {file_name} added to {}", path.display()).green()
-                ),
-                Err(e) => eprintln!(
-                    "{}",
-                    format!("⚠ failed to add {file_name} to {}: {e}", path.display()).yellow()
-                ),
-            },
-            None => println!(
+        }
+    } else {
+        String::new()
+    };
+    let Some(new_content) = append_ignore_entry(&content, file_name) else {
+        println!(
+            "{}",
+            format!("✔ {file_name} already exists in {}", path.display()).green()
+        );
+        return true;
+    };
+    match fs::write(path, new_content) {
+        Ok(()) => {
+            println!(
                 "{}",
-                format!("✔ {file_name} already exists in {}", path.display()).green()
-            ),
+                format!("✔ {file_name} added to {}", path.display()).green()
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                format!("⚠ failed to add {file_name} to {}: {e}", path.display()).yellow()
+            );
+            false
         }
     }
 }
@@ -2515,6 +2559,63 @@ mod tests {
         fs::create_dir_all(broken.join(".gitignore")).unwrap();
         append_to_ignores(&broken, ".env.keys");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_append_to_ignores_below_the_git_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let new_dir = |name: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let read = |path: &str| fs::read_to_string(root.join(path)).ok();
+
+        // not in a git work tree: nothing is created
+        let deep = new_dir("svc/api");
+        append_to_ignores(&deep, ".env.keys");
+        assert_eq!(read(".gitignore"), None);
+
+        // `.git` is a file in submodules and linked work trees
+        fs::write(root.join(".git"), "gitdir: ../main/.git/worktrees/repo\n").unwrap();
+        append_to_ignores(&deep, ".env.keys");
+        assert_eq!(read(".gitignore").as_deref(), Some(".env.keys\n"));
+        assert_eq!(read("svc/.gitignore"), None);
+        assert_eq!(read("svc/api/.gitignore"), None);
+
+        // existing rules are kept, and the entry is added only once
+        fs::write(root.join(".gitignore"), "target\n/.env.keys").unwrap();
+        let expected = "target\n/.env.keys\n.env.keys\n";
+        append_to_ignores(&deep, ".env.keys");
+        append_to_ignores(&new_dir("web"), ".env.keys");
+        assert_eq!(read(".gitignore").as_deref(), Some(expected));
+
+        // ignored by a `.gitignore` in between, or by the one next to the keys file
+        fs::write(root.join(".gitignore"), "target\n").unwrap();
+        fs::write(root.join("svc/.gitignore"), ".env.keys\n").unwrap();
+        append_to_ignores(&deep, ".env.keys");
+        fs::write(root.join("web/.gitignore"), "dist\n").unwrap();
+        append_to_ignores(&root.join("web"), ".env.keys");
+        assert_eq!(read("svc/.gitignore").as_deref(), Some(".env.keys\n"));
+        assert_eq!(read("web/.gitignore").as_deref(), Some("dist\n.env.keys\n"));
+        assert_eq!(read(".gitignore").as_deref(), Some("target\n"));
+
+        // a nested repository has its own root
+        let nested = new_dir("vendor/lib/conf");
+        fs::create_dir(root.join("vendor/lib/.git")).unwrap();
+        append_to_ignores(&nested, ".env.keys");
+        assert_eq!(
+            read("vendor/lib/.gitignore").as_deref(),
+            Some(".env.keys\n")
+        );
+        assert_eq!(read(".gitignore").as_deref(), Some("target\n"));
+
+        // the `.gitignore` next to the keys file can't be used: fall back to the root
+        let broken = new_dir("broken");
+        fs::create_dir(broken.join(".gitignore")).unwrap();
+        append_to_ignores(&broken, ".env.keys");
+        assert_eq!(read(".gitignore").as_deref(), Some("target\n.env.keys\n"));
     }
 
     #[test]

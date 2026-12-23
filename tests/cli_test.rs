@@ -882,6 +882,29 @@ fn encrypt_and_set_other_dir_file_save_private_key_next_to_it() {
     );
 }
 
+/// A `.env.keys` created in a subdirectory is ignored by the `.gitignore` at the root of the
+/// repository, whichever directory the command runs in.
+#[test]
+fn new_env_keys_in_a_subdirectory_is_added_to_the_root_gitignore() {
+    for (cwd, env_file) in [("", "svc/.env"), ("svc", ".env"), ("web", "../svc/.env")] {
+        let sb = Sandbox::new();
+        fs::create_dir(sb.path(".git")).unwrap();
+        fs::create_dir(sb.path("web")).unwrap();
+        sb.write(".gitignore", "target\n");
+        sb.write("svc/.env", "DB_PASSWORD=pass1\n");
+        let output = sb
+            .command(["encrypt", "-f", env_file])
+            .current_dir(sb.path(cwd))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{cwd}: {}", stderr(&output));
+        assert!(sb.path("svc/.env.keys").is_file(), "{cwd}");
+        assert_eq!(sb.read(".gitignore"), "target\n.env.keys\n", "{cwd}");
+        assert!(!sb.path("svc/.gitignore").exists(), "{cwd}");
+        assert!(!sb.path("web/.gitignore").exists(), "{cwd}");
+    }
+}
+
 #[test]
 fn encrypt_already_encrypted_file_reports_no_changes() {
     let sb = Sandbox::new();
