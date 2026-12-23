@@ -2740,6 +2740,30 @@ fn get_pretty_print_is_json() {
     }
 }
 
+/// Without a sub-command nothing was printed at all, with exit code 0.
+#[test]
+fn missing_sub_command_prints_help() {
+    let sb = Sandbox::new();
+    let assert_help = |output: Output, usage: &str| {
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{err}");
+        assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+        assert!(err.contains(usage) && err.contains("Commands:"), "{err}");
+    };
+    for args in [&[][..], &["-p", "dev"], &["--no-color"]] {
+        assert_help(sb.run(args), "Usage: dotenvx ");
+        // mkey runs dotenvx, but prints its own help
+        let output = Command::new(env!("CARGO_BIN_EXE_mkey"))
+            .args(args)
+            .env("HOME", &sb.home)
+            .env("DOTENVX_DIR", sb.dotenvx_dir())
+            .output()
+            .unwrap();
+        assert_help(output, "Usage: mkey ");
+    }
+    assert!(sb.ok(&["--help"]).contains("Usage: dotenvx "));
+}
+
 // ---------------------------------------------------------------- global profiles
 
 #[test]

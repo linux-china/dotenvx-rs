@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // run the sub-commands
     let app = build_global_keys_app();
-    let matches = app.get_matches();
+    let matches = app.clone().get_matches();
     // `-c` runs a command with the global credentials, not the `.env` of the current directory
     if matches.get_many::<String>("command").is_some() {
         reset_profile(&mut raw_args);
@@ -71,6 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
+    } else {
+        // no sub-command: print the help of mkey (stderr, exit 2), `dotenvx` would print its own
+        app.arg_required_else_help(true).get_matches_from(["mkey"]);
     }
     run_dotenvx_command(&raw_args);
     Ok(())
