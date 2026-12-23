@@ -1,11 +1,12 @@
 use crate::commands::crypt_util::{encrypt_env_item, normalize_public_key};
 use crate::commands::framework::detect_framework;
 use crate::commands::{
-    adjust_env_key, create_env_file, dotenv_double_quote, get_env_file_arg,
+    adjust_env_key, create_env_file, dotenv_double_quote, exit_with_error, get_env_file_arg,
     get_or_create_public_key_for_file, get_public_key_for_file, get_public_key_name_for_file,
-    is_plain_key, is_properties_file, is_public_key_name, is_public_key_of_file, is_sensitive_key,
-    is_valid_env_key, line_ending_of, properties_escape, replace_key_entries,
-    resign_env_file_if_signed, resolve_env_key, shell_single_quote, update_env_file,
+    is_plain_key, is_private_key_name, is_properties_file, is_public_key_name,
+    is_public_key_of_file, is_sensitive_key, is_valid_env_key, line_ending_of, properties_escape,
+    refuse_keys_file, replace_key_entries, resign_env_file_if_signed, resolve_env_key,
+    shell_single_quote, update_env_file,
 };
 use arboard::Clipboard;
 use clap::ArgMatches;
@@ -15,10 +16,23 @@ use std::{fs, io};
 
 pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let mut env_file = get_env_file_arg(command_matches, profile);
+    refuse_keys_file(&env_file, "set");
+    // checked before the value is read: `--clipboard` clears the clipboard, maybe the only copy
+    let refuse_private_key = |key: &str| {
+        // `--encrypt` wins over `--plain`
+        let is_plain = command_matches.get_flag("plain") && !command_matches.get_flag("encrypt");
+        if is_private_key_name(key) && !is_plain {
+            exit_with_error(format!(
+                "{key} is a private key, `set` does not encrypt it. Nothing changed. Save it with \
+                 `dotenvx keypair --import` or in .env.keys, or use `--plain` to write it as plain text."
+            ));
+        }
+    };
     let key_arg: String;
     let mut value: String;
     if let Some(key) = command_matches.get_one::<String>("key") {
         key_arg = key.to_string();
+        refuse_private_key(&key_arg);
         let value_arg = command_matches
             .get_one::<String>("value")
             .map(|s| s.as_str());
@@ -75,6 +89,7 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
                 std::process::exit(1);
             }
         };
+        refuse_private_key(&key_arg);
         value = match rpassword::prompt_password("Value: ") {
             Ok(value) => value,
             Err(e) => {

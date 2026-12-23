@@ -4,9 +4,9 @@ use crate::commands::{
     KeyPatterns, compile_key_patterns, construct_env_file_header, content_has_public_key_for_file,
     entry_line_count, get_env_file_arg, get_or_create_public_key_for_file,
     get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text, is_plain_key,
-    is_properties_file, is_public_key_name, line_ending_of, read_properties_file, should_encrypt,
-    split_assignment, split_lines, unquote_properties_value, update_env_file, with_line_ending,
-    write_public_key_to_file,
+    is_private_key_name, is_properties_file, is_public_key_name, line_ending_of,
+    read_properties_file, refuse_keys_file, should_encrypt, split_assignment, split_lines,
+    unquote_properties_value, update_env_file, with_line_ending, write_public_key_to_file,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -35,6 +35,7 @@ fn public_key_or_exit(env_file: &str) -> String {
 
 pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let env_file = get_env_file_arg(command_matches, profile);
+    refuse_keys_file(&env_file, "encrypt");
     let env_keys = command_matches.get_many::<String>("keys");
     let is_stdout = command_matches.get_flag("stdout");
     let is_sign_required = command_matches.get_flag("sign");
@@ -75,6 +76,7 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             std::process::exit(1);
         }
     };
+    warn_plaintext_private_keys(&env_file, &entries);
     let mut hint = format!(".env file({env_file})");
     if patterns.is_some() {
         hint = format!("keys in .env file: {env_file}");
@@ -140,6 +142,21 @@ pub fn encrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         } else {
             update_env_file(&env_file, &public_key, &new_file_content);
             println!("{}", format!("✔ {hint} encrypted ({env_file})").green());
+        }
+    }
+}
+
+/// The private keys of the file stay in plaintext: say so, the user may commit the "encrypted" file.
+fn warn_plaintext_private_keys(env_file: &str, entries: &[(String, String)]) {
+    for (key, value) in entries {
+        if is_private_key_name(key) && !value.is_empty() && !value.starts_with("encrypted:") {
+            eprintln!(
+                "{}",
+                format!(
+                    "Warning: {key} in {env_file} is a private key and is not encrypted. Move it to .env.keys before you commit {env_file}."
+                )
+                .yellow()
+            );
         }
     }
 }
@@ -285,9 +302,12 @@ pub fn encrypt_env_entries(
     } else {
         for entry in dotenvx_rs::raw_env::from_path_iter(env_file)?.entries() {
             let entry = entry?;
-            // encrypt the value unless it is already encrypted or the key contains `_plain`
-            // (case-insensitive, the same rule as `set`, review §3.4)
-            if !is_plain_key(&entry.key) && !entry.value.starts_with("encrypted:") {
+            // encrypt the value unless it is already encrypted, a private key, or the key contains
+            // `_plain` (case-insensitive, the same rule as `set`, review §3.4)
+            if !is_plain_key(&entry.key)
+                && !is_private_key_name(&entry.key)
+                && !entry.value.starts_with("encrypted:")
+            {
                 // a value with `$VAR` references is encrypted as a template, so that it is still
                 // expanded when loaded (review §2.2)
                 let encrypted_text = encrypt_env_item(public_key, &entry.plaintext_to_encrypt())?;

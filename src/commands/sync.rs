@@ -5,9 +5,10 @@ use crate::commands::model::KeyPair;
 use crate::commands::{
     construct_env_file_header, dotenv_value_text, entry_line_count, get_dotenvx_home,
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
-    get_public_key_name_for_file, is_properties_file, is_public_key_name, keys_file_for_env_file,
-    line_ending_of, private_key_exists_in_file, properties_escape, resign_env_file_if_signed,
-    should_encrypt, split_assignment, write_key_pair, write_private_key_to_file,
+    get_public_key_name_for_file, is_private_key_name, is_properties_file, is_public_key_name,
+    keys_file_for_env_file, line_ending_of, private_key_exists_in_file, properties_escape,
+    refuse_keys_file, resign_env_file_if_signed, should_encrypt, split_assignment, write_key_pair,
+    write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -83,6 +84,9 @@ pub fn sync_command(command_matches: &ArgMatches) {
         .get_one::<String>("target")
         .unwrap()
         .to_string();
+    // the private keys of a source would be copied to the target, which may be committed
+    refuse_keys_file(&source, "sync");
+    refuse_keys_file(&target, "sync");
     if !Path::new(&source).exists() {
         fail(format!("Source file '{source}' does not exist."));
     }
@@ -91,6 +95,22 @@ pub fn sync_command(command_matches: &ArgMatches) {
     } else {
         sync_to_new_target(&source, &target);
     }
+}
+
+/// Whether a source entry is a private key in plaintext. It is not encrypted, and the target may be
+/// committed, so it is not copied; dotenvx never reads a private key from an env file anyway.
+fn is_plaintext_private_key(key: &str, raw_value: &str) -> bool {
+    is_private_key_name(key) && !raw_value.starts_with("encrypted:")
+}
+
+fn warn_private_key_not_copied(key: &str, source: &str, target: &str) {
+    eprintln!(
+        "{}",
+        format!(
+            "Warning: {key} in {source} is a private key in plain text, it is not copied to {target}. Move it to .env.keys."
+        )
+        .yellow()
+    );
 }
 
 /// Create `target` from `source` with a new key pair: every value that is encrypted in `source`
@@ -143,6 +163,11 @@ fn sync_to_new_target(source: &str, target: &str) {
             Some((prefix, key, value_text)) => {
                 // a plain value with `$VAR` references is encrypted as a template (review §2.2)
                 let raw_value = parse_env_entry_plaintext(&entry_text, is_properties);
+                if is_plaintext_private_key(key, raw_value.as_deref().unwrap_or_default()) {
+                    warn_private_key_not_copied(key, source, target);
+                    i = end;
+                    continue;
+                }
                 let needs_encryption = raw_value
                     .as_deref()
                     .is_some_and(|v| v.starts_with("encrypted:") || should_encrypt(key));
@@ -254,14 +279,17 @@ fn sync_to_existing_target(source: &str, target: &str) {
     let target_items =
         read_env_items(target).unwrap_or_else(|e| fail(format!("failed to parse {target}: {e}")));
     let target_public_key = get_public_key_for_file(target).unwrap_or_default();
-    let absent_keys: Vec<String> = ordered_keys(source)
+    let (private_keys, absent_keys): (Vec<String>, Vec<String>) = ordered_keys(source)
         .into_iter()
         .filter(|key| {
             !is_public_key_name(key)
                 && source_items.contains_key(key)
                 && !target_items.contains_key(key)
         })
-        .collect();
+        .partition(|key| is_plaintext_private_key(key, &source_items[key]));
+    for key in &private_keys {
+        warn_private_key_not_copied(key, source, target);
+    }
     if target_public_key.is_empty() {
         let encrypted_keys: Vec<&str> = absent_keys
             .iter()

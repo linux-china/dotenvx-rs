@@ -3706,6 +3706,208 @@ fn set_rejects_invalid_public_key() {
     }
 }
 
+/// `encrypt -f .env.keys` encrypted the private key with its own public key, and it was lost unless the
+/// global key store had a copy: no command that encrypts accepts a `.env.keys`
+#[test]
+fn env_keys_file_is_never_encrypted() {
+    let (sk, other) = ("11".repeat(32), "22".repeat(32));
+    // CRLF, a comment and no final newline: the file must stay the same byte for byte
+    let keys = format!("# my keys\r\nDOTENV_PRIVATE_KEY=\"{sk}\"\r\nOTHER_TOKEN=abc");
+    let cases: [&[&str]; 13] = [
+        &["encrypt", "-f", ".env.keys"],
+        &["encrypt", "-f", "./sub/.env.keys"],
+        &["encrypt", "-f", ".env.keys", "--stdout"],
+        &["encrypt", "-f", ".env.keys", "--sign"],
+        &["encrypt", "-f", ".env.keys", "--keys", "OTHER*"],
+        // the profile `keys` maps to the same file
+        &["-p", "keys", "encrypt"],
+        &["set", "-f", ".env.keys", "DOTENV_PRIVATE_KEY_PROD", &other],
+        &["set", "-f", ".env.keys", "--plain", "HOST", "localhost"],
+        &["set", "-f", ".env.keys", "--stdout", "HOST", "localhost"],
+        &["rotate", "-f", ".env.keys"],
+        &["sync", ".env.b", ".env.keys"],
+        &["sync", ".env.keys", ".env.b"],
+        &["sync", ".env.keys", ".env.new"],
+    ];
+    for args in cases {
+        let sb = Sandbox::new();
+        sb.write(".env.keys", &keys);
+        sb.write("sub/.env.keys", &keys);
+        sb.write(".env.b", "B=1\n");
+        let output = sb.run(args);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("holds private keys"), "{args:?}: {err}");
+        assert!(stdout(&output).is_empty(), "{args:?}: {output:?}");
+        assert_eq!(sb.read(".env.keys"), keys, "{args:?}");
+        assert_eq!(sb.read("sub/.env.keys"), keys, "{args:?}");
+        assert_eq!(sb.read(".env.b"), "B=1\n", "{args:?}");
+        assert!(!sb.path(".env.new").exists(), "{args:?}");
+        assert!(!sb.dotenvx_dir().exists(), "{args:?}");
+    }
+
+    // a missing `.env.keys` is not created as an env file with a public key
+    let sb = Sandbox::new();
+    for args in [
+        &["encrypt", "-f", ".env.keys"][..],
+        &["set", "-f", ".env.keys", "A", "1"],
+    ] {
+        assert_eq!(sb.run(args).status.code(), Some(1), "{args:?}");
+        assert!(!sb.path(".env.keys").exists(), "{args:?}");
+    }
+}
+
+/// A `.env.keys` that an older version encrypted can be decrypted while the global key store has the key
+#[test]
+fn encrypted_env_keys_file_is_recovered_by_decrypt() {
+    let sb = Sandbox::new();
+    sb.ok(&["set", "API_TOKEN", "abc"]);
+    let sk = raw_value(&sb.read(".env.keys"), "DOTENV_PRIVATE_KEY").unwrap();
+    // what the older version wrote: the private key encrypted with its own public key
+    sb.ok(&["set", "API_TOKEN", &sk]);
+    let encrypted = sb.read(".env").replace("API_TOKEN", "DOTENV_PRIVATE_KEY");
+    assert!(!encrypted.contains(&sk), "{encrypted}");
+    sb.write(".env.keys", &encrypted);
+    sb.ok(&["decrypt", "-f", ".env.keys"]);
+    assert_eq!(
+        raw_value(&sb.read(".env.keys"), "DOTENV_PRIVATE_KEY"),
+        Some(sk)
+    );
+}
+
+#[test]
+fn encrypt_keeps_private_keys_in_plaintext() {
+    let sk = "22".repeat(32);
+    for (file, private_key, token) in [
+        (".env", "DOTENV_PRIVATE_KEY_PROD", "API_TOKEN"),
+        (".env.keys.bak", "DOTENV_PRIVATE_KEY", "API_TOKEN"),
+        (
+            "application.properties",
+            "dotenv.private.key.prod",
+            "api.token",
+        ),
+    ] {
+        for keys in [&[][..], &["--keys", "*"]] {
+            let sb = Sandbox::new();
+            sb.write(file, &format!("{token}=abc\n{private_key}={sk}\n"));
+            let output = sb.run(&[&["encrypt", "-f", file], keys].concat());
+            let err = stderr(&output);
+            assert!(output.status.success(), "{file}: {err}");
+            let content = sb.read(file);
+            assert!(
+                content.contains(&format!("\n{private_key}={sk}\n")),
+                "{file}: {content}"
+            );
+            assert!(!content.contains("=abc"), "{file}: {content}");
+            // it is not protected, so the user is told, without printing it
+            assert!(err.contains("Warning"), "{file}: {err}");
+            assert!(err.contains(private_key), "{file}: {err}");
+            assert!(!err.contains(&sk), "{file}: {err}");
+        }
+    }
+    // no warning without a private key
+    let sb = Sandbox::new();
+    sb.write(".env", "API_TOKEN=abc\n");
+    let output = sb.run(&["encrypt"]);
+    assert!(!stderr(&output).contains("Warning"), "{output:?}");
+}
+
+/// A private key is not encrypted, and only written in plaintext to an env file on request
+#[test]
+fn set_refuses_private_keys_unless_plain() {
+    let sk = "22".repeat(32);
+    let original = "A=1\n";
+    for (file, key) in [
+        (".env", "DOTENV_PRIVATE_KEY"),
+        (".env", "DOTENV_PRIVATE_KEY_PROD"),
+        // normalized to `DOTENV_PRIVATE_KEY_PROD`
+        (".env", "dotenv.private-key.prod"),
+        ("application.properties", "dotenv.private.key.prod"),
+    ] {
+        let sb = Sandbox::new();
+        sb.write(file, original);
+        for flags in [&[][..], &["--encrypt"], &["--stdout"]] {
+            let args = [&["set", "-f", file], flags, &[key, &sk]].concat();
+            let output = sb.run(&args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+            assert!(err.contains("is a private key"), "{args:?}: {err}");
+            assert!(!err.contains(&sk), "{args:?}: {err}");
+            assert_eq!(sb.read(file), original, "{args:?}");
+            assert!(!sb.path(".env.keys").exists(), "{args:?}");
+        }
+        sb.ok(&["set", "-f", file, "--plain", key, &sk]);
+        let content = sb.read(file);
+        assert!(content.contains(&sk), "{file} {key}: {content}");
+        assert!(!content.contains("encrypted:"), "{file} {key}: {content}");
+    }
+}
+
+/// `sync` neither encrypts a plaintext private key nor copies it to an env file that may be committed
+#[test]
+fn sync_does_not_copy_plaintext_private_keys() {
+    let sk = "22".repeat(32);
+    for target_exists in [false, true] {
+        let sb = Sandbox::new();
+        sb.write(
+            ".env",
+            &format!("API_TOKEN=abc\nDOTENV_PRIVATE_KEY_PROD={sk}\nHOST=localhost\n"),
+        );
+        if target_exists {
+            sb.write(".env.test", "B=1\n");
+            sb.ok(&["encrypt", "-f", ".env.test"]);
+        }
+        let output = sb.run(&["sync", ".env", ".env.test"]);
+        let err = stderr(&output);
+        assert!(output.status.success(), "{err}");
+        assert!(err.contains("DOTENV_PRIVATE_KEY_PROD"), "{err}");
+        assert!(!err.contains(&sk), "{err}");
+        let content = sb.read(".env.test");
+        assert!(!content.contains("DOTENV_PRIVATE_KEY"), "{content}");
+        assert!(content.contains("HOST="), "{content}");
+        assert!(content.contains("API_TOKEN=\"encrypted:"), "{content}");
+    }
+
+    // a value that is encrypted in the source stays encrypted
+    for target_exists in [false, true] {
+        let sb = Sandbox::new();
+        sb.ok(&["set", "TOKEN", &sk]);
+        let content = sb.read(".env").replace("TOKEN", "DOTENV_PRIVATE_KEY_PROD");
+        sb.write(".env", &content);
+        if target_exists {
+            sb.write(".env.test", "B=1\n");
+            sb.ok(&["encrypt", "-f", ".env.test"]);
+        }
+        sb.ok(&["sync", ".env", ".env.test"]);
+        let content = sb.read(".env.test");
+        assert!(
+            content.contains("DOTENV_PRIVATE_KEY_PROD=\"encrypted:"),
+            "{content}"
+        );
+        let value = sb.ok(&["get", "-f", ".env.test", "DOTENV_PRIVATE_KEY_PROD"]);
+        assert!(value.contains(&sk), "{value}");
+    }
+}
+
+#[test]
+fn doctor_warns_about_private_keys_in_env_files() {
+    let pk = public_key_of(&"11".repeat(32));
+    let sk = "22".repeat(32);
+    let sb = Sandbox::new();
+    sb.write(
+        ".env",
+        &format!("DOTENV_PUBLIC_KEY=\"{pk}\"\nDOTENV_PRIVATE_KEY_PROD={sk}\n"),
+    );
+    let output = sb.run(&["doctor"]);
+    let err = stderr(&output);
+    assert!(output.status.success(), "{err}");
+    assert!(
+        err.contains("Private key 'DOTENV_PRIVATE_KEY_PROD'"),
+        "{err}"
+    );
+    assert!(!err.contains(&sk), "{err}");
+}
+
 #[test]
 fn encrypt_decrypt_keep_crlf_line_endings() {
     let sb = Sandbox::new();

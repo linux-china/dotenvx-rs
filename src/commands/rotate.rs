@@ -5,7 +5,7 @@ use crate::commands::{
     get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
     get_public_key_name_for_file, is_env_file_name, is_properties_file, is_public_key_name,
     is_walkable, public_key_names_for_file, read_dotenv_file, read_public_key_from_file,
-    trim_private_key, write_env_file, write_key_pair, write_private_key_to_file,
+    refuse_keys_file, trim_private_key, write_env_file, write_key_pair, write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 /// Plaintext values, comments and lines the parser doesn't recognize are kept verbatim.
 pub fn rotate_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let env_file = get_env_file_arg(command_matches, profile);
+    refuse_keys_file(&env_file, "rotate");
     if !Path::new(&env_file).is_file() {
         eprintln!("The specified .env file does not exist: {env_file}");
         std::process::exit(1);

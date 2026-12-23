@@ -88,6 +88,17 @@ pub fn is_properties_file(env_file: &str) -> bool {
     FileKind::of(env_file) == FileKind::Properties
 }
 
+/// Exit with 1 if `env_file` is a `.env.keys` file. The commands that encrypt must not touch it: its
+/// public key is derived from the private key it holds, so that key would be encrypted with itself.
+pub fn refuse_keys_file(env_file: &str, command: &str) {
+    if path_file_name(env_file) == KEYS_FILE_NAME {
+        exit_with_error(format!(
+            "{env_file} holds private keys, `dotenvx {command}` does not work on it. Nothing changed. \
+             Edit the file by hand, or save a private key with `dotenvx keypair --import`."
+        ));
+    }
+}
+
 /// Whether `key` is an acceptable key name for `env_file`: dotenv files need a valid
 /// environment variable name, other files accept any key.
 pub fn validate_key_name(key: &str, env_file: &str) -> bool {
@@ -165,9 +176,9 @@ pub fn is_sensitive_key(key_name: &str) -> bool {
 }
 
 /// Whether a plaintext value of this key should be encrypted because of the key name: the name is
-/// sensitive and does not opt out with `_plain`.
+/// sensitive, does not opt out with `_plain`, and is not a private key.
 pub fn should_encrypt(key_name: &str) -> bool {
-    is_sensitive_key(key_name) && !is_plain_key(key_name)
+    is_sensitive_key(key_name) && !is_plain_key(key_name) && !is_private_key_name(key_name)
 }
 
 /// Private key of the public key in the global key store (falls back to the key store on a USB disk),
@@ -1649,6 +1660,15 @@ pub fn is_public_key_name(key: &str) -> bool {
     key.starts_with("DOTENV_PUBLIC_KEY") || key.starts_with("dotenv.public.key")
 }
 
+/// Whether `key` names a dotenvx private key: `DOTENV_PRIVATE_KEY*`, or `dotenv.private.key*` in a
+/// `.properties` file, in any letter case. A plaintext value is never encrypted: with the file's own
+/// key, it could not be decrypted again.
+pub fn is_private_key_name(key: &str) -> bool {
+    key.to_uppercase()
+        .replace(['-', '.'], "_")
+        .starts_with("DOTENV_PRIVATE_KEY")
+}
+
 pub fn is_public_key_included(file_content: &str) -> bool {
     file_content.contains("DOTENV_PUBLIC_KEY") || file_content.contains("dotenv.public.key")
 }
@@ -2936,6 +2956,24 @@ mod tests {
         // `_plain` wins over a sensitive name
         for key in ["API_KEY_PLAIN", "db.password_plain", "HOST_PLAIN", "HOST"] {
             assert!(!should_encrypt(key), "{key} should not be encrypted");
+        }
+        for key in ["DOTENV_PRIVATE_KEY", "dotenv.private.key.prod"] {
+            assert!(!should_encrypt(key), "{key} should not be encrypted");
+        }
+    }
+
+    #[test]
+    fn test_is_private_key_name() {
+        for key in [
+            "DOTENV_PRIVATE_KEY",
+            "DOTENV_PRIVATE_KEY_PROD",
+            "dotenv_private_key",
+            "dotenv.private.key.prod",
+        ] {
+            assert!(is_private_key_name(key), "{key} is a private key");
+        }
+        for key in ["DOTENV_PUBLIC_KEY", "PRIVATE_KEY", "MY_DOTENV_PRIVATE_KEY"] {
+            assert!(!is_private_key_name(key), "{key} is not a private key");
         }
     }
 
