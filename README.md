@@ -331,8 +331,6 @@ Every private key found there is verified against the `DOTENV_PUBLIC_KEY` of the
 **File permissions**: On Unix, dotenvx writes every file that holds private keys or decrypted plaintext with `0600`
 (owner read/write only) permissions, so other users on the same machine cannot read them. This applies to
 `$HOME/.dotenvx/.env.keys.json`, `.env.keys` files, the sealed `.aes` files, and the plaintext output of
-`dotenvx decrypt` / `dotenvx --unseal`. Note that in-memory private keys and passwords are wrapped with `zeroize`
-and cleared from memory after use to limit exposure via swap or core dumps.
 
 ### How to check my setup with `dotenvx doctor`?
 
