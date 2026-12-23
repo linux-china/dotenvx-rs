@@ -2,8 +2,8 @@ use crate::commands::crypt_util::{decrypt_env_item, decrypt_env_item_plaintext, 
 use crate::commands::encrypt::inline_comment;
 use crate::commands::model::EnvFile;
 use crate::commands::{
-    compile_key_patterns, dotenv_value_text, ending_of, entry_line_count, get_env_file_arg,
-    get_private_key, get_private_key_for_file, get_private_key_for_public_key,
+    FileKind, compile_key_patterns, dotenv_value_text, ending_of, entry_line_count,
+    get_env_file_arg, get_private_key, get_private_key_for_file, get_private_key_for_public_key,
     get_public_key_from_text_file, is_encrypted_value_text, is_properties_file, is_public_key_name,
     is_remote_env_file, parse_properties, path_file_name, properties_escape,
     public_key_names_for_file, read_content_from_dotenv_url, resign_env_file_if_signed,
@@ -56,8 +56,8 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
             );
             std::process::exit(1);
         }
-        // decrypt normal text file if not .env or .properties file
-        if !file_name.starts_with(".env") && !is_properties_file(&file_name) {
+        // only print other text files (`.xml`, `.json`, ...); `*.env` is a dotenv file, as in `encrypt`
+        if FileKind::of(&file_name) == FileKind::Other {
             if let Err(e) = decrypt_normal_text_file(&env_file) {
                 eprintln!("{}", format!("✘ {e}").red());
                 std::process::exit(1);

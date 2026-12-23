@@ -2209,6 +2209,91 @@ fn set_on_properties_file_keeps_key_case() {
     );
 }
 
+/// `*.env` is a dotenv file for `decrypt` too: it used to be handled as a plain text file, printed
+/// to stdout without unquoting, while the file stayed encrypted and `--format`/`--keys` were ignored.
+#[test]
+fn decrypt_named_env_file_in_place() {
+    let sb = Sandbox::new();
+    let file = "deploy/prod.env";
+    let body = "# note\nAPI_TOKEN='a\"b' # keep\nexport API_KEY=k1\nNAME=x\n";
+    sb.write(file, body);
+    sb.ok(&["encrypt", "-f", file]);
+    let encrypted = sb.read(file);
+    assert_eq!(encrypted.matches("encrypted:").count(), 3, "{encrypted}");
+
+    // the stdout modes keep the file as it is
+    for args in [&["--format", "json"][..], &["--dump"]] {
+        let json = sb.ok(&[&["decrypt", "-f", file], args].concat());
+        let entries = parse_json(&json);
+        assert_eq!(entries["API_TOKEN"], "a\"b", "{args:?}");
+        assert_eq!(entries["API_KEY"], "k1", "{args:?}");
+    }
+    let json = sb.ok(&["decrypt", "-f", file, "--format", "json", "--keys", "NAME"]);
+    assert_eq!(
+        parse_json(&json),
+        HashMap::from([("NAME".to_string(), "x".to_string())])
+    );
+    assert_eq!(sb.read(file), encrypted);
+
+    // `--keys` decrypts only the matched keys in place
+    sb.ok(&["decrypt", "-f", file, "--keys", "NAME"]);
+    let content = sb.read(file);
+    assert!(content.contains("\nNAME=\"x\"\n"), "{content}");
+    assert_eq!(content.matches("encrypted:").count(), 2, "{content}");
+
+    let out = sb.ok(&["decrypt", "-f", file]);
+    assert!(!out.contains("k1"), "{out}");
+    let content = sb.read(file);
+    assert!(!content.contains("encrypted:"), "{content}");
+    assert!(content.contains("\nexport API_KEY=\"k1\"\n"), "{content}");
+    assert!(content.contains(" # keep\n"), "{content}");
+    // the written value is read back as the same value
+    let json = sb.ok(&["get", "-f", file, "--format", "json"]);
+    assert_eq!(parse_json(&json)["API_TOKEN"], "a\"b");
+}
+
+/// Other text files (`.xml`, ...) are still printed to stdout and never rewritten.
+#[test]
+fn decrypt_other_text_file_only_prints() {
+    let sb = Sandbox::new();
+    sb.ok(&["set", "API_TOKEN", "abc"]);
+    let env = sb.read(".env");
+    let public_key = raw_value(&env, "DOTENV_PUBLIC_KEY").unwrap();
+    let secret = raw_value(&env, "API_TOKEN").unwrap();
+    let xml = format!("<!-- DOTENV_PUBLIC_KEY={public_key} -->\n<token>{secret}</token>\n");
+    sb.write("config.env.xml", &xml);
+    let out = sb.ok(&["decrypt", "-f", "config.env.xml"]);
+    assert!(out.contains("<token>abc</token>"), "{out}");
+    assert_eq!(sb.read("config.env.xml"), xml);
+}
+
+/// `set` declares the public key in a `*.env` file that has none, like in `.env`: the file used to
+/// hold encrypted values without the public key they were encrypted with.
+#[test]
+fn set_adds_public_key_to_named_env_file() {
+    let sb = Sandbox::new();
+    for file in [".env", "prod.env"] {
+        sb.write(file, "A=1\n");
+        sb.ok(&["set", "-f", file, "API_TOKEN", "abc"]);
+        let content = sb.read(file);
+        assert!(
+            raw_value(&content, "DOTENV_PUBLIC_KEY").is_some_and(|v| v.len() == 66),
+            "{file}: {content}"
+        );
+        assert!(
+            content.contains("\nA=1\nAPI_TOKEN=\"encrypted:"),
+            "{content}"
+        );
+        assert_eq!(
+            sb.ok(&["get", "-f", file, "API_TOKEN"]).trim(),
+            r#"API_TOKEN="abc""#
+        );
+        // the header is added once
+        sb.ok(&["set", "-f", file, "B", "2"]);
+        assert_eq!(sb.read(file).matches("DOTENV_PUBLIC_KEY=").count(), 1);
+    }
+}
+
 /// `.properties` files are read as UTF-8, and non-ASCII values are written as `\uXXXX`: they used to
 /// be decoded as Windows-1252, so `encrypt` + `decrypt` replaced `密码` with `å¯†ç `.
 #[test]

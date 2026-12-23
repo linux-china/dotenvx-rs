@@ -935,7 +935,7 @@ pub fn create_env_file<P: AsRef<Path>>(
 pub fn update_env_file<P: AsRef<Path>>(env_file: P, public_key: &str, content: &str) {
     let display = env_file.as_ref().display();
     let file_name = file_name_of(env_file.as_ref()).unwrap_or_else(|e| exit_with_error(e));
-    if (is_properties_file(file_name) || file_name.starts_with(".env"))
+    if FileKind::of(file_name) != FileKind::Other
         && !content_has_public_key_for_file(content, file_name)
     {
         let header = construct_env_file_header(
