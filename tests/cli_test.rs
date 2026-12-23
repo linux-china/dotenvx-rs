@@ -2148,6 +2148,105 @@ fn rotate_keeps_public_keys_of_other_profiles() {
     assert!(after.ends_with(&content), "{after}");
 }
 
+/// Wrap the ciphertext of `key` in `file` over several lines, joined with `separator`.
+fn wrap_ciphertext(sb: &Sandbox, file: &str, key: &str, separator: &str) {
+    let content = sb.read(file);
+    let line = content
+        .lines()
+        .find(|l| l.starts_with(&format!("{key}=")))
+        .unwrap();
+    let (head, tail) = line.split_at(key.len() + 40);
+    let (middle, tail) = tail.split_at(60);
+    let wrapped = [head, middle, tail].join(separator);
+    sb.write(file, &content.replacen(line, &wrapped, 1));
+}
+
+#[test]
+fn rotate_wrapped_ciphertext_next_to_duplicated_ones() {
+    // the duplicated line made up for the wrapped value in the count of re-encrypted values:
+    // `rotate` reported success and `WRAPPED` could not be decrypted anymore
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(".env", "API_TOKEN=tok\nWRAPPED=secret # note\nLAST=1\n");
+    sb.ok(&["encrypt"]);
+    let content = sb.read(".env");
+    let line = content
+        .lines()
+        .find(|l| l.starts_with("API_TOKEN="))
+        .unwrap();
+    sb.write(".env", &format!("{content}{line}\n"));
+    wrap_ciphertext(&sb, ".env", "WRAPPED", "\n");
+    let before = sb.read(".env");
+    assert_eq!(sb.ok(&["get", "WRAPPED"]).trim(), r#"WRAPPED="secret""#);
+
+    let out = sb.ok(&["rotate"]);
+    assert!(out.contains("4 encrypted value(s)"), "{out}");
+    for (key, value) in [("API_TOKEN", "tok"), ("WRAPPED", "secret"), ("LAST", "1")] {
+        assert_eq!(
+            sb.ok(&["get", key]).trim(),
+            format!("{key}=\"{value}\""),
+            "{key}"
+        );
+    }
+    // the wrapped value is a single line now, with its comment
+    let after = sb.read(".env");
+    assert_eq!(after.lines().count(), before.lines().count() - 2);
+    let wrapped = after.lines().find(|l| l.starts_with("WRAPPED=")).unwrap();
+    assert!(wrapped.ends_with("\" # note"), "{wrapped}");
+    assert_eq!(after.matches("\nAPI_TOKEN=").count(), 2, "{after}");
+}
+
+#[test]
+fn rotate_wrapped_ciphertext_keeps_crlf_and_signature() {
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(".env", "export WRAPPED=secret\r\nHOST_PLAIN=localhost\r\n");
+    sb.ok(&["encrypt"]);
+    wrap_ciphertext(&sb, ".env", "export WRAPPED", "\r\n");
+    sb.ok(&["encrypt", "--sign"]);
+
+    sb.ok(&["rotate"]);
+    sb.ok(&["verify"]);
+    assert_eq!(sb.ok(&["get", "WRAPPED"]).trim(), r#"WRAPPED="secret""#);
+    let after = sb.read(".env");
+    assert_eq!(after.matches('\n').count(), after.matches("\r\n").count());
+    assert!(after.contains("\r\nexport WRAPPED=\"encrypted:"), "{after}");
+    assert!(after.contains("\r\nHOST_PLAIN=localhost\r\n"), "{after}");
+}
+
+#[test]
+fn rotate_wrapped_ciphertext_of_properties() {
+    let sb = Sandbox::new();
+    let file = "application.properties";
+    sb.write(".env.keys", "");
+    sb.write(file, "db.password=secret\nserver.port: 8080\n");
+    sb.ok(&["encrypt", "-f", file]);
+    wrap_ciphertext(&sb, file, "db.password", "\\\n    ");
+    let get = |key: &str| sb.ok(&["get", "-f", file, key]).trim().to_string();
+    assert_eq!(get("db.password"), r#"db.password="secret""#);
+
+    sb.ok(&["rotate", "-f", file]);
+    assert_eq!(get("db.password"), r#"db.password="secret""#);
+    let after = sb.read(file);
+    assert!(!after.contains('\\'), "{after}");
+    assert!(after.ends_with("\nserver.port: 8080\n"), "{after}");
+}
+
+#[test]
+fn rotate_properties_with_duplicated_keys() {
+    let sb = Sandbox::new();
+    sb.write(".env.keys", "");
+    sb.write(
+        "application.properties",
+        "db.password=one\ndb.password=two\n",
+    );
+    sb.ok(&["encrypt", "-f", "application.properties"]);
+    sb.ok(&["rotate", "-f", "application.properties"]);
+    let out = sb.ok(&["decrypt", "-f", "application.properties", "--stdout"]);
+    assert!(out.contains("db.password=one"), "{out}");
+    assert!(out.contains("db.password=two"), "{out}");
+}
+
 #[test]
 fn rotate_missing_file_fails() {
     let sb = Sandbox::new();

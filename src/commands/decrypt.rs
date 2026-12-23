@@ -443,7 +443,7 @@ fn parse_env_content(
 }
 
 /// The entries of `content` in file order, a duplicated key occurs once per assignment.
-fn parse_env_content_ordered(
+pub(crate) fn parse_env_content_ordered(
     content: &str,
     is_properties: bool,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {

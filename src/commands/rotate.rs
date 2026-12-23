@@ -1,17 +1,19 @@
 use crate::commands::crypt_util::{decrypt_env_item_plaintext, encrypt_env_item};
+use crate::commands::decrypt::parse_env_content_ordered;
 use crate::commands::model::{KeyPair, get_signature, sign_and_update_env_file_content};
 use crate::commands::{
-    EcKeyPair, construct_env_file_header, dotenv_keys_files_for_env_file, get_env_file_arg,
-    get_private_key_for_file, get_private_key_name_for_file, get_public_key_for_file,
-    get_public_key_name_for_file, is_env_file_name, is_properties_file, is_public_key_name,
-    is_walkable, public_key_names_for_file, read_dotenv_file, read_public_key_from_file,
-    refuse_keys_file, trim_private_key, write_env_file, write_key_pair, write_private_key_to_file,
+    EcKeyPair, construct_env_file_header, dotenv_keys_files_for_env_file, entry_span,
+    get_env_file_arg, get_private_key_for_file, get_private_key_name_for_file,
+    get_public_key_for_file, get_public_key_name_for_file, is_env_file_name, is_properties_file,
+    is_public_key_name, is_walkable, public_key_names_for_file, read_dotenv_file,
+    read_public_key_from_file, refuse_keys_file, split_assignment, split_lines, trim_private_key,
+    write_env_file, write_key_pair, write_private_key_to_file,
 };
 use clap::ArgMatches;
 use colored::Colorize;
 use dotenvx_rs::common::get_profile_name_from_file;
-use std::collections::HashSet;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// `dotenvx rotate`: generate a new key pair, re-encrypt every encrypted value with it and
@@ -33,8 +35,9 @@ pub fn rotate_command(command_matches: &ArgMatches, profile: &Option<String>) {
 fn rotate_env_file(env_file: &str, profile: &Option<String>) -> Result<(), String> {
     let file_content = fs::read_to_string(env_file).map_err(|e| e.to_string())?;
     let is_properties = is_properties_file(env_file);
-    // raw (still encrypted) entries from the real parser, used to confirm what the line scanner finds
-    let raw_entries = read_raw_entries(env_file).map_err(|e| e.to_string())?;
+    // raw (still encrypted) entries from the real parser, used to confirm the rotated content
+    let raw_entries =
+        parse_env_content_ordered(&file_content, is_properties).map_err(|e| e.to_string())?;
     let has_encrypted = raw_entries.iter().any(|(_, v)| v.starts_with("encrypted:"));
     let old_public_key = get_public_key_for_file(env_file).ok();
     let old_private_key = if has_encrypted {
@@ -266,21 +269,6 @@ fn warn_shared_key_users(env_file: &str, old_public_key: &str, keys_files: &[Pat
     );
 }
 
-/// Entries as written in the file, without decryption. Duplicated keys are all kept.
-fn read_raw_entries(
-    env_file: &str,
-) -> Result<HashSet<(String, String)>, Box<dyn std::error::Error>> {
-    if is_properties_file(env_file) {
-        Ok(read_dotenv_file(env_file)?.into_iter().collect())
-    } else {
-        let mut entries = HashSet::new();
-        for item in dotenvx_rs::raw_env::from_path_iter(env_file)? {
-            entries.insert(item?);
-        }
-        Ok(entries)
-    }
-}
-
 /// `.env.keys` files that held the old private key of `env_file` (next to the file, then cwd).
 /// If none holds it, the nearest `.env.keys` that has no such key name yet gets the new key;
 /// an unrelated key with the same name is never overwritten.
@@ -321,149 +309,128 @@ struct RotatedContent {
 }
 
 /// Re-encrypt every `encrypted:` value in `content` with `new_public_key` and replace the old
-/// public key, touching nothing else. A value is only rotated when the real parser agrees on
-/// its key and value (`raw_entries`); an `encrypted:` value the scanner sees but the parser
-/// doesn't confirm aborts the rotation instead of leaving undecryptable data behind.
+/// public key, touching nothing else. The content is rewritten entry by entry, like `encrypt` does:
+/// a ciphertext wrapped over several lines becomes a single line. The result is only returned when
+/// the real parser confirms it against `raw_entries`, the entries of `content` (see
+/// [`check_rotated_entries`]), so no undecryptable value is ever left behind.
 /// A `DOTENV_PUBLIC_KEY*` line is replaced when it holds `old_public_key`; without an old public
 /// key only a line named after the file itself (`own_public_key_names`) is, the public keys of
 /// other profiles are never touched (review §3.20).
 fn rotate_content(
     content: &str,
     is_properties: bool,
-    raw_entries: &HashSet<(String, String)>,
+    raw_entries: &[(String, String)],
     old_private_key: Option<&str>,
     old_public_key: Option<&str>,
     own_public_key_names: &[String],
     new_public_key: &str,
 ) -> Result<RotatedContent, String> {
+    let syntax_hint = if is_properties { ".properties" } else { ".env" };
+    let (lines, raw_lines) = split_lines(content);
     let mut output = String::with_capacity(content.len());
-    let mut reencrypted = 0;
+    let mut ciphertexts: Vec<String> = Vec::new();
     let mut public_key_replaced = false;
-    for raw_line in content.split_inclusive('\n') {
-        let (line, ending) = split_line_ending(raw_line);
-        let Some((key, value_start)) = parse_assignment(line, is_properties) else {
-            output.push_str(raw_line);
+    let mut i = 0;
+    while i < lines.len() {
+        let end = i + entry_span(syntax_hint, &lines, i);
+        let entry = raw_lines[i..end].concat();
+        // the value text is the end of the entry's first line
+        let value_start = split_assignment(syntax_hint, lines[i])
+            .map(|(_, _, value_text)| lines[i].len() - value_text.len());
+        i = end;
+        // an entry that can't be parsed on its own is kept, the final check decides
+        let parsed = parse_env_content_ordered(&entry, is_properties)
+            .ok()
+            .and_then(|entries| entries.into_iter().next());
+        let (Some(value_start), Some((key, value))) = (value_start, parsed) else {
+            output.push_str(&entry);
             continue;
         };
-        let value = parse_value(&line[value_start..]);
-        let new_token = if value.token.starts_with("encrypted:") {
-            if !raw_entries.contains(&(key.to_owned(), value.token.to_owned())) {
-                return Err(format!(
-                    "can not parse the encrypted value of '{key}', nothing changed"
-                ));
-            }
+        let new_value = if value.starts_with("encrypted:") {
             let private_key = old_private_key.ok_or("private key not found, nothing changed")?;
             // a template stays a template (review §2.2)
-            let plain = decrypt_env_item_plaintext(private_key, value.token)
+            let plain = decrypt_env_item_plaintext(private_key, &value)
                 .map_err(|e| format!("failed to decrypt '{key}': {e}, nothing changed"))?;
-            reencrypted += 1;
-            Some(encrypt_env_item(new_public_key, &plain).map_err(|e| e.to_string())?)
-        } else if is_public_key_name(key)
+            let ciphertext = encrypt_env_item(new_public_key, &plain).map_err(|e| e.to_string())?;
+            ciphertexts.push(ciphertext.clone());
+            ciphertext
+        } else if is_public_key_name(&key)
             && match old_public_key {
-                Some(pk) => pk == value.token.trim(),
-                None => own_public_key_names.iter().any(|name| name == key),
+                Some(pk) => pk == value.trim(),
+                None => own_public_key_names.contains(&key),
             }
         {
             public_key_replaced = true;
-            Some(new_public_key.to_owned())
+            new_public_key.to_owned()
         } else {
-            None
+            output.push_str(&entry);
+            continue;
         };
-        match new_token {
-            Some(token) => {
-                let token_start = value_start + value.token_offset;
-                output.push_str(&line[..token_start]);
-                output.push_str(&token);
-                output.push_str(&line[token_start + value.token.len()..]);
-                output.push_str(ending);
-            }
-            None => output.push_str(raw_line),
-        }
+        let range = value_range(&entry, value_start, is_properties);
+        output.push_str(&entry[..range.start]);
+        output.push_str(&new_value);
+        output.push_str(&entry[range.end..]);
     }
-    let encrypted_total = raw_entries
-        .iter()
-        .filter(|(_, v)| v.starts_with("encrypted:"))
-        .count();
-    if reencrypted < encrypted_total {
-        return Err(format!(
-            "only {reencrypted} of {encrypted_total} encrypted values could be located in the file, nothing changed"
-        ));
-    }
+    let new_entries = parse_env_content_ordered(&output, is_properties)
+        .map_err(|_| "the rotated content can not be parsed, nothing changed")?;
+    check_rotated_entries(raw_entries, &new_entries, &ciphertexts)?;
     Ok(RotatedContent {
         content: output,
-        reencrypted,
+        reencrypted: ciphertexts.len(),
         public_key_replaced,
     })
 }
 
-fn split_line_ending(raw_line: &str) -> (&str, &str) {
-    if let Some(line) = raw_line.strip_suffix("\r\n") {
-        (line, "\r\n")
-    } else if let Some(line) = raw_line.strip_suffix('\n') {
-        (line, "\n")
-    } else {
-        (raw_line, "")
-    }
-}
-
-/// Parse `[export ]KEY=value` (dotenv) or `key=value` / `key: value` / `key value` (properties).
-/// Returns the key and the byte offset where the value starts, `None` for comments/blank lines.
-fn parse_assignment(line: &str, is_properties: bool) -> Option<(&str, usize)> {
-    let indent = line.len() - line.trim_start().len();
-    let rest = &line[indent..];
-    if rest.is_empty() || rest.starts_with('#') || (is_properties && rest.starts_with('!')) {
-        return None;
-    }
-    let (key, after_key) = if is_properties {
-        let end = rest
-            .find(|c: char| c == '=' || c == ':' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        let after = &rest[end..];
-        let trimmed = after.trim_start();
-        let after_sep = trimmed
-            .strip_prefix(['=', ':'])
-            .map(|s| s.trim_start())
-            .unwrap_or(trimmed);
-        (&rest[..end], indent + end + (after.len() - after_sep.len()))
-    } else {
-        let body = rest.strip_prefix("export ").unwrap_or(rest);
-        let body_start = indent + (rest.len() - body.len());
-        let eq = body.find('=')?;
-        let after = &body[eq + 1..];
-        let value_start = body_start + eq + 1 + (after.len() - after.trim_start().len());
-        (body[..eq].trim(), value_start)
-    };
-    if key.is_empty() {
-        return None;
-    }
-    Some((key, after_key))
-}
-
-struct Value<'a> {
-    token: &'a str,
-    /// offset of `token` inside the value text (1 when quoted)
-    token_offset: usize,
-}
-
-/// The value token, without surrounding quotes and without a trailing inline comment.
-fn parse_value(value_text: &str) -> Value<'_> {
-    for quote in ['"', '\''] {
-        if let Some(inner) = value_text.strip_prefix(quote)
-            && let Some(end) = inner.find(quote)
-        {
-            return Value {
-                token: &inner[..end],
-                token_offset: 1,
-            };
+/// Confirm that `new_entries` are `old_entries` with every `encrypted:` value replaced by the next
+/// one of `ciphertexts`, and nothing else changed but public keys. All are in file order with
+/// duplicates included: comparing deduplicated entries or counts would miss a ciphertext that was
+/// not rotated.
+fn check_rotated_entries(
+    old_entries: &[(String, String)],
+    new_entries: &[(String, String)],
+    ciphertexts: &[String],
+) -> Result<(), String> {
+    let mut ciphertexts = ciphertexts.iter();
+    for ((key, old_value), (new_key, new_value)) in old_entries.iter().zip(new_entries) {
+        let expected = if old_value.starts_with("encrypted:") {
+            ciphertexts.next()
+        } else if is_public_key_name(key) {
+            Some(new_value)
+        } else {
+            Some(old_value)
+        };
+        if new_key != key || expected != Some(new_value) {
+            return Err(format!(
+                "can not rotate the entry of '{key}', nothing changed"
+            ));
         }
     }
-    let end = value_text
-        .find(char::is_whitespace)
-        .unwrap_or(value_text.len());
-    Value {
-        token: &value_text[..end],
-        token_offset: 0,
+    if new_entries.len() != old_entries.len() || ciphertexts.next().is_some() {
+        return Err("the rotated content has other entries, nothing changed".to_owned());
     }
+    Ok(())
+}
+
+/// Byte range of the value in the text of an `entry`, continuation lines included, but without
+/// surrounding quotes, line ending and (dotenv) trailing inline comment.
+fn value_range(entry: &str, value_start: usize, is_properties: bool) -> Range<usize> {
+    let value_text = entry[value_start..].trim_end_matches(['\r', '\n']);
+    for quote in ['"', '\''] {
+        if let Some(inner) = value_text.strip_prefix(quote)
+            && let Some(len) = inner.find(quote)
+        {
+            return value_start + 1..value_start + 1 + len;
+        }
+    }
+    let len = if is_properties {
+        // no inline comments: the value is the rest of the entry
+        value_text.len()
+    } else {
+        value_text
+            .find(char::is_whitespace)
+            .unwrap_or(value_text.len())
+    };
+    value_start..value_start + len
 }
 
 #[cfg(test)]
@@ -471,10 +438,8 @@ mod tests {
     use super::*;
     use crate::commands::crypt_util::decrypt_env_item;
 
-    fn raw_of(content: &str) -> HashSet<(String, String)> {
-        dotenvx_rs::raw_env::from_read_iter(content.as_bytes())
-            .flatten()
-            .collect()
+    fn raw_of(content: &str) -> Vec<(String, String)> {
+        parse_env_content_ordered(content, false).unwrap()
     }
 
     #[test]
@@ -597,6 +562,58 @@ mod tests {
     }
 
     #[test]
+    fn test_rotate_content_aborts_when_a_ciphertext_is_missed() {
+        let old = EcKeyPair::generate();
+        let new = EcKeyPair::generate();
+        let enc = encrypt_env_item(&old.get_pk_hex(), "x").unwrap();
+        // wrapped inside a quote that doesn't start the value: the parser reads it, but the entry
+        // ends at its first line for the scanner
+        let (head, tail) = enc.split_at(40);
+        let content = format!("A={enc}\nA={enc}\nW={head}\"\n{tail}\"\n");
+        let raw = raw_of(&content);
+        assert_eq!(raw.len(), 3);
+        let error = rotate_content(
+            &content,
+            false,
+            &raw,
+            Some(&old.get_sk_hex()),
+            Some(&old.get_pk_hex()),
+            &names("DOTENV_PUBLIC_KEY"),
+            &new.get_pk_hex(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("'W'"), "{error}");
+    }
+
+    #[test]
+    fn test_check_rotated_entries() {
+        let entries = |items: &[(&str, &str)]| -> Vec<(String, String)> {
+            items
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let old = entries(&[
+            ("DOTENV_PUBLIC_KEY", "old"),
+            ("A", "encrypted:1"),
+            ("A", "encrypted:1"),
+            ("P", "plain"),
+        ]);
+        let ciphertexts = ["encrypted:2".to_owned(), "encrypted:3".to_owned()];
+        let check = |new: &[(&str, &str)]| check_rotated_entries(&old, &entries(new), &ciphertexts);
+        let pk = ("DOTENV_PUBLIC_KEY", "new");
+        let (a2, a3, p) = (("A", "encrypted:2"), ("A", "encrypted:3"), ("P", "plain"));
+        assert!(check(&[pk, a2, a3, p]).is_ok());
+        // a value that was not re-encrypted, a changed value or key, a lost or an added entry
+        assert!(check(&[pk, a2, ("A", "encrypted:1"), p]).is_err());
+        assert!(check(&[pk, a2, a3, ("P", "other")]).is_err());
+        assert!(check(&[pk, a2, a3, ("Q", "plain")]).is_err());
+        assert!(check(&[pk, a2, a3]).is_err());
+        assert!(check(&[pk, a2, a3, p, p]).is_err());
+    }
+
+    #[test]
     fn test_rotate_content_properties() {
         let old = EcKeyPair::generate();
         let new = EcKeyPair::generate();
@@ -605,14 +622,7 @@ mod tests {
             "dotenv.public.key={}\napp.name=demo\nserver.port: 8080\ndb.password: {enc}\n",
             old.get_pk_hex()
         );
-        let raw: HashSet<(String, String)> = [
-            ("dotenv.public.key".to_owned(), old.get_pk_hex()),
-            ("app.name".to_owned(), "demo".to_owned()),
-            ("server.port".to_owned(), "8080".to_owned()),
-            ("db.password".to_owned(), enc.clone()),
-        ]
-        .into_iter()
-        .collect();
+        let raw = parse_env_content_ordered(&content, true).unwrap();
         let rotated = rotate_content(
             &content,
             true,
