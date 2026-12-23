@@ -186,6 +186,9 @@ You can use the `dotenvx decrypt --export` command to decrypt the dotenv file an
   current shell.
 - `eval $( dotenvx get key --format shell )` command will export key's value from .env as environment variable.
 
+With `--format shell`, `$VAR` and `${VAR}` references in the values are expanded, like `dotenvx run` does. The other
+formats print the values as written.
+
 **Tips**: if you use [direnv](https://direnv.net/), and you can add `eval $( dotenvx decrypt --stdout --format shell )`
 to the `.envrc` file to automatically load .env as the environment variables when you enter the directory.
 

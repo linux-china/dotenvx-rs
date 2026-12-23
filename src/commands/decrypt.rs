@@ -12,7 +12,7 @@ use crate::commands::{
 use clap::ArgMatches;
 use colored::Colorize;
 use dotenvx_rs::common::get_profile_name_from_file;
-use dotenvx_rs::raw_env::raw_value_of_plaintext;
+use dotenvx_rs::raw_env::{parse_expanded, raw_value_of_plaintext};
 use indexmap::IndexMap;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -84,10 +84,19 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
         }
     };
     // file order, a duplicated key keeps its first position and its last value (review §3.17)
-    let mut entries: IndexMap<String, String> = ordered_entries
-        .iter()
-        .map(|(key, plaintext)| (key.clone(), raw_value_of_plaintext(plaintext)))
-        .collect();
+    let format = command_matches.get_one::<String>("format");
+    let mut entries: IndexMap<String, String> = if !is_dump && format.is_some_and(|f| f == "shell")
+    {
+        match expand_env_plaintexts(&env_file, &file_content, &ordered_entries) {
+            Ok(entries) => entries,
+            Err(e) => {
+                eprintln!("{}", format!("✘ failed to load {env_file}: {e}").red());
+                std::process::exit(1);
+            }
+        }
+    } else {
+        raw_entries(&ordered_entries)
+    };
     let env_keys = command_matches.get_many::<String>("keys");
     let mut hint = format!(".env file({env_file})");
     if let Some(keys) = env_keys {
@@ -111,7 +120,7 @@ pub fn decrypt_command(command_matches: &ArgMatches, profile: &Option<String>) {
     }
     // stdout with format shell, json or csv
     if is_stdout
-        && let Some(fmt) = command_matches.get_one::<String>("format")
+        && let Some(fmt) = format
         && fmt != "text"
     {
         std_output(&entries, &Some(fmt));
@@ -234,6 +243,92 @@ pub fn decrypt_env_entries_ordered(
     Ok(decrypt_env_content_ordered(env_file, content)?
         .into_iter()
         .collect())
+}
+
+/// The entries of [`decrypt_env_plaintexts_ordered`] with their values as written.
+fn raw_entries(plaintexts: &[(String, String)]) -> IndexMap<String, String> {
+    plaintexts
+        .iter()
+        .map(|(key, plaintext)| (key.clone(), raw_value_of_plaintext(plaintext)))
+        .collect()
+}
+
+/// Like [`decrypt_env_entries_ordered`], but with the values to load into a shell
+/// (`--format shell`): `$VAR` / `${VAR}` are expanded, see [`expand_env_plaintexts`].
+pub fn load_env_entries_ordered(
+    env_file: &str,
+    content: &str,
+) -> Result<IndexMap<String, String>, Box<dyn std::error::Error>> {
+    let plaintexts = decrypt_env_plaintexts_ordered(env_file, content)?;
+    expand_env_plaintexts(env_file, content, &plaintexts)
+}
+
+/// The value of `key` to load into a shell, `raw_value` is its decrypted value as written.
+///
+/// Expanding a reference needs the other entries of the file, which may be encrypted: they are
+/// only decrypted when the value may have one, so other plain values still need no private key.
+pub fn load_env_value(
+    env_file: &str,
+    key: &str,
+    raw_value: String,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if !raw_value.contains('$') || is_properties_file(env_file) {
+        return Ok(raw_value);
+    }
+    let content = read_env_content(env_file)?;
+    let mut may_have_references = false;
+    for entry in dotenvx_rs::raw_env::from_read_iter(Cursor::new(content.as_bytes())).entries() {
+        let entry = entry?;
+        if entry.key == key {
+            // the last one wins; whether a ciphertext is a template is only known once decrypted
+            may_have_references = entry.has_references() || entry.value.starts_with("encrypted:");
+        }
+    }
+    if !may_have_references {
+        return Ok(raw_value);
+    }
+    let mut entries = load_env_entries_ordered(env_file, &content)?;
+    Ok(entries.swap_remove(key).unwrap_or(raw_value))
+}
+
+/// The entries of `content` with `$VAR` / `${VAR}` expanded by the same parser as `run`, so that
+/// `eval "$(dotenvx decrypt --format shell)"` sets the values that `run` injects.
+///
+/// `plaintexts` are the entries of `content` as [`decrypt_env_plaintexts_ordered`] gives them, with
+/// the private key found by the CLI, for remote files too. The keys of a `.properties` file are not
+/// environment variables, and its `${...}` belong to the framework that reads it: they are kept.
+fn expand_env_plaintexts(
+    env_file: &str,
+    content: &str,
+    plaintexts: &[(String, String)],
+) -> Result<IndexMap<String, String>, Box<dyn std::error::Error>> {
+    if is_properties_file(env_file) {
+        return Ok(raw_entries(plaintexts));
+    }
+    // both parsers read the same entries in the same order
+    let mut plaintexts = plaintexts.iter();
+    let mut current_key = String::new();
+    let expanded = parse_expanded(
+        content.as_bytes(),
+        |name| std::env::var(name).ok(),
+        |key, raw_value| {
+            current_key = key.to_owned();
+            let plaintext = plaintexts.next();
+            debug_assert!(plaintext.is_some_and(|(k, _)| k == key));
+            Ok(plaintext
+                .filter(|_| raw_value.starts_with("encrypted:"))
+                .map(|(_, plaintext)| plaintext.clone()))
+        },
+    );
+    match expanded {
+        Ok(entries) => Ok(entries.into_iter().collect()),
+        // the content was parsed before, only the expansion can fail; the error of the parser has
+        // the text of the value, which may be a secret
+        Err(_) => Err(format!(
+            "can not expand the `$` in the value of `{current_key}`, write a literal `$` as `\\$` or use single quotes"
+        )
+        .into()),
+    }
 }
 
 /// The raw (not decrypted) entries of `env_file`: `encrypted:` values are kept as they are.

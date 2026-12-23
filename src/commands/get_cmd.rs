@@ -1,6 +1,7 @@
 use crate::commands::crypt_util::{decrypt_env_item, generate_totp_password};
 use crate::commands::decrypt::{
-    decrypt_env_entries_ordered, private_key_for_env_items, read_env_content, read_env_items,
+    decrypt_env_entries_ordered, load_env_entries_ordered, load_env_value,
+    private_key_for_env_items, read_env_content, read_env_items,
 };
 use crate::commands::{
     adjust_env_key, get_env_file_arg, is_remote_env_file, read_dotenv_file, std_output,
@@ -16,6 +17,9 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let format = command_matches
         .get_one::<String>("format")
         .unwrap_or(&default_format);
+    // `shell` is for loading: `$VAR` references are expanded like `run` does, the other formats
+    // show the values as written
+    let is_shell = format == "shell";
     let is_env_override = true; // command_matches.get_flag("override");
     // if a key is provided, we read the .env file and print the value of the key
     // an IndexMap: `KEY` comes before `KEY_PASSWORD`, all entries in file order (review §3.17)
@@ -76,6 +80,12 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
         } else {
             // a missing key is an error in every format, an empty value is not (review §2.10)
             match entries.get(&key_name) {
+                Some(value) if is_shell => {
+                    load_env_value(&env_file, &key_name, decrypt_value(value)).unwrap_or_else(|e| {
+                        eprintln!("Error: failed to load '{key_name}' of {env_file}: {e}");
+                        std::process::exit(1);
+                    })
+                }
                 Some(value) => decrypt_value(value),
                 None => {
                     eprintln!("Key '{key_name}' not found in {env_file}");
@@ -109,7 +119,12 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
             eprintln!("Error: failed to read {env_file}: {e}");
             std::process::exit(1);
         });
-        decrypted_entries = decrypt_env_entries_ordered(&env_file, &content).unwrap_or_else(|e| {
+        let entries = if is_shell {
+            load_env_entries_ordered(&env_file, &content)
+        } else {
+            decrypt_env_entries_ordered(&env_file, &content)
+        };
+        decrypted_entries = entries.unwrap_or_else(|e| {
             eprintln!("Error: failed to decrypt {env_file}: {e}");
             std::process::exit(1);
         });

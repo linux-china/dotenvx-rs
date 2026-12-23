@@ -83,6 +83,11 @@ impl Entry {
     pub fn plaintext_to_encrypt(&self) -> String {
         plaintext_to_encrypt(&self.source, &self.value)
     }
+
+    /// Whether loading this value expands something: it has an unescaped `$` outside single quotes.
+    pub fn has_references(&self) -> bool {
+        has_substitution(&self.source)
+    }
 }
 
 /// Marks a decrypted plaintext as a *template*: the rest of the plaintext is the source text of a
