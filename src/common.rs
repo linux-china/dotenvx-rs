@@ -18,11 +18,14 @@ pub fn decode_base64_lenient(value: &str) -> Result<Vec<u8>, base64ct::Error> {
 
 /// Directory of the global dotenvx store: `$DOTENVX_DIR` if set, otherwise `$HOME/.dotenvx`.
 /// `None` when `DOTENVX_DIR` is unset and the home directory can't be determined (review §2.1).
+///
+/// A blank `DOTENVX_DIR` counts as unset: as a path it is the current directory, and the private
+/// keys would be written into the project.
 pub fn try_get_dotenvx_home() -> Option<PathBuf> {
-    if let Ok(dotenvx_dir) = env::var("DOTENVX_DIR") {
-        return Some(PathBuf::from(dotenvx_dir));
+    match env::var("DOTENVX_DIR") {
+        Ok(dotenvx_dir) if !dotenvx_dir.trim().is_empty() => Some(PathBuf::from(dotenvx_dir)),
+        _ => dirs::home_dir().map(|home| home.join(".dotenvx")),
     }
-    dirs::home_dir().map(|home| home.join(".dotenvx"))
 }
 
 /// Directory of the global dotenvx store: `$DOTENVX_DIR` if set, otherwise `$HOME/.dotenvx`.

@@ -1995,8 +1995,14 @@ pub(crate) mod test_support {
     ///
     /// Under CI (`CI` set, as GitHub Actions does) a missing `DOTENVX_DIR` is an error
     /// instead of a skip, so these tests can't be skipped silently (review §5.3).
+    ///
+    /// A blank `DOTENVX_DIR` is missing too: `get_dotenvx_home` then gives the real store.
     pub(crate) fn isolated_dotenvx_dir() -> Option<PathBuf> {
-        let Some(dir) = std::env::var_os("DOTENVX_DIR").map(PathBuf::from) else {
+        let Some(dir) = std::env::var("DOTENVX_DIR")
+            .ok()
+            .filter(|dir| !dir.trim().is_empty())
+            .map(PathBuf::from)
+        else {
             if running_in_ci() {
                 panic!("DOTENVX_DIR must be set in CI, otherwise the key store tests are skipped");
             }

@@ -247,6 +247,32 @@ fn init_records_absolute_env_file_path_in_global_store() {
     );
 }
 
+/// A blank `DOTENVX_DIR` (a variable without a value in Docker or CI) counts as unset: the private
+/// key goes to `$HOME/.dotenvx`, never into the project directory
+#[test]
+fn blank_dotenvx_dir_falls_back_to_the_home_directory() {
+    for blank in ["", " ", "\t\n"] {
+        let sb = Sandbox::new();
+        let run = |args: &[&str]| {
+            let output = sb.command(args).env("DOTENVX_DIR", blank).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+            stdout(&output)
+        };
+        run(&["init"]);
+        run(&["set", "API_KEY", "s3cr3t"]);
+        assert!(run(&["get", "API_KEY"]).contains("s3cr3t"));
+
+        let files: Vec<_> = fs::read_dir(&sb.project)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, [".env"], "DOTENVX_DIR={blank:?}");
+        let public_key = raw_value(&sb.read(".env"), "DOTENV_PUBLIC_KEY").unwrap();
+        let store = fs::read_to_string(sb.home.join(".dotenvx/.env.keys.json")).unwrap();
+        assert!(store.contains(&public_key), "{store}");
+    }
+}
+
 #[test]
 fn init_does_not_overwrite_env_file_with_public_key() {
     let sb = Sandbox::new();
