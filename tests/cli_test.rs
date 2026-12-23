@@ -2588,6 +2588,92 @@ fn keypair_remove_deletes_key_from_global_store() {
     assert_eq!(sb.run(&["keypair", public_key]).status.code(), Some(1));
 }
 
+/// A missing key used to be printed as an empty value with exit code 0, so a script could not tell
+/// it from a key pair, and `eval` exported an empty private key.
+#[test]
+fn keypair_without_key_pair_exits_with_error() {
+    let sb = Sandbox::new();
+    let assert_missing = |expected: &str| {
+        for args in [
+            &["keypair"][..],
+            &["keypair", "--format", "shell"],
+            &["keypair", "--dump"],
+        ] {
+            let output = sb.run(args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+            assert!(stdout(&output).is_empty(), "{args:?}: {}", stdout(&output));
+            assert!(
+                err.contains("no key pair found for .env"),
+                "{args:?}: {err}"
+            );
+            assert!(err.contains(expected), "{args:?}: {err}");
+        }
+    };
+    // neither key
+    assert_missing("DOTENV_PRIVATE_KEY");
+    // only the public key: the error names it
+    let (_, pk) = ecies::utils::generate_keypair();
+    let pk_hex = hex::encode(pk.serialize_compressed());
+    let content = format!("DOTENV_PUBLIC_KEY=\"{pk_hex}\"\nA=1\n");
+    sb.write(".env", &content);
+    assert_missing(&pk_hex);
+    assert_eq!(sb.read(".env"), content);
+    assert!(!sb.path(".env.keys").exists());
+}
+
+/// A key store that can't be read used to be listed as `No key pairs found.`, as if the private
+/// keys were lost.
+#[test]
+fn keypair_reports_broken_key_store() {
+    let sb = Sandbox::new();
+    // no key store yet: there really are no keys
+    assert!(sb.ok(&["keypair", "--all"]).contains("No key pairs found"));
+
+    let (_, pk) = ecies::utils::generate_keypair();
+    let pk_hex = hex::encode(pk.serialize_compressed());
+    sb.write(".env", &format!("DOTENV_PUBLIC_KEY=\"{pk_hex}\"\n"));
+    let store = sb.dotenvx_dir().join(".env.keys.json");
+    fs::create_dir_all(sb.dotenvx_dir()).unwrap();
+    let secret = "0123456789abcdef";
+    for content in [
+        String::new(),
+        format!(r#"{{"version": "0.1.0", "keys": {{"{pk_hex}": {{"private_key": "{secret}""#),
+        // valid JSON of the wrong type: serde quotes the value in its message
+        format!(r#"{{"{pk_hex}": "{secret}"}}"#),
+        format!(r#"{{"version": "0.1.0", "metadata": {{}}, "keys": {{"{pk_hex}": "{secret}"}}}}"#),
+    ] {
+        fs::write(&store, &content).unwrap();
+        for args in [
+            &["keypair", "--all"][..],
+            &["keypair", &pk_hex],
+            // the lookup of the private key skips the broken store
+            &["keypair"],
+        ] {
+            let output = sb.run(args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+            assert!(stdout(&output).is_empty(), "{args:?}: {}", stdout(&output));
+            assert!(
+                err.contains("Failed to parse") && err.contains(".env.keys.json"),
+                "{args:?}: {err}"
+            );
+            assert!(!err.contains(secret), "{args:?}: {err}");
+        }
+        assert_eq!(fs::read_to_string(&store).unwrap(), content);
+    }
+    // an I/O error, like a missing permission
+    fs::remove_file(&store).unwrap();
+    fs::create_dir(&store).unwrap();
+    let output = sb.run(&["keypair", "--all"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("Failed to read"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 // ---------------------------------------------------------------- global profiles
 
 #[test]

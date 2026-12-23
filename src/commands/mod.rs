@@ -187,12 +187,10 @@ pub fn find_private_key_from_home(public_key_hex: &str) -> Option<String> {
     dotenvx_rs::common::find_private_key_in_global_store(public_key_hex)
 }
 
-pub fn find_all_keys() -> HashMap<String, KeyPair> {
-    if let Ok(key_store) = DotenvxKeyStore::load_global() {
-        key_store.keys.clone()
-    } else {
-        HashMap::new()
-    }
+/// All key pairs of the global key store, none if there is no key store yet. A store that can't be
+/// read or parsed is an error: an empty result would look like the private keys are lost.
+pub fn find_all_keys() -> anyhow::Result<HashMap<String, KeyPair>> {
+    Ok(DotenvxKeyStore::load_global_or_new()?.keys)
 }
 
 /// Restrict a sensitive file (private keys, decrypted plaintext, sealed key store)
@@ -2776,7 +2774,7 @@ mod tests {
         // the existing private key is untouched, and nothing went to the global store
         assert_eq!(fs::read_to_string(&keys_file).unwrap(), old_content);
         assert!(
-            DotenvxKeyStore::load_global()
+            DotenvxKeyStore::load_global_or_new()
                 .map_or(true, |store| !store.keys.contains_key(&new.get_pk_hex()))
         );
     }

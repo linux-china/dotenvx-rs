@@ -43,10 +43,14 @@ impl DotenvxKeyStore {
         let is_new_format = json_value
             .as_object()
             .is_some_and(|obj| obj.contains_key("version"));
+        // the message of serde quotes the unexpected value, which may be a private key
+        let type_error =
+            |_| anyhow!("not a key store, an entry is missing a field or has a wrong type");
         if is_new_format {
-            Ok(serde_json::from_value(json_value)?)
+            serde_json::from_value(json_value).map_err(type_error)
         } else {
-            let keys: HashMap<String, KeyPair> = serde_json::from_value(json_value)?;
+            let keys: HashMap<String, KeyPair> =
+                serde_json::from_value(json_value).map_err(type_error)?;
             let mut metadata = HashMap::new();
             metadata.insert("uuid".to_owned(), uuid::Uuid::now_v7().to_string());
             Ok(DotenvxKeyStore {
@@ -57,15 +61,6 @@ impl DotenvxKeyStore {
         }
     }
 
-    pub fn load_global() -> anyhow::Result<DotenvxKeyStore> {
-        let env_keys_json_file = Self::global_path();
-        if env_keys_json_file.exists() {
-            let file_content = fs::read_to_string(&env_keys_json_file)?;
-            return Self::from_json(&file_content);
-        }
-        Err(anyhow!("$HOME/.dotenvx/.env.keys.json not found"))
-    }
-
     /// Load the global key store, or create an empty one ONLY if the file does not exist.
     /// Any other error (corrupted json, permission denied...) is returned, so that the existing
     /// private keys are never overwritten by an empty store.
@@ -74,7 +69,7 @@ impl DotenvxKeyStore {
         match fs::read_to_string(&env_keys_json_file) {
             Ok(file_content) => Self::from_json(&file_content).map_err(|e| {
                 anyhow!(
-                    "Failed to parse {}: {e}. Please fix or back up the file manually, private keys are not saved.",
+                    "Failed to parse {}: {e}. The file is left unchanged, please fix it or restore it from a backup.",
                     env_keys_json_file.display()
                 )
             }),
@@ -696,7 +691,7 @@ mod tests {
     #[test]
     #[ignore = "depends on the global key store of this machine"]
     fn test_global() {
-        DotenvxKeyStore::load_global().unwrap();
+        DotenvxKeyStore::load_global_or_new().unwrap();
     }
 
     /// sign -> embed -> verify, on generated keys: no dependency on the repository's .env
