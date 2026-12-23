@@ -20,8 +20,7 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
     // if a key is provided, we read the .env file and print the value of the key
     // an IndexMap: `KEY` comes before `KEY_PASSWORD`, all entries in file order (review §3.17)
     let mut decrypted_entries: IndexMap<String, String> = IndexMap::new();
-    if let Some(key_name) = key_arg {
-        let key_name = adjust_env_key(key_name, &env_file);
+    if let Some(key_arg) = key_arg {
         // `get KEY <value>` decrypts the value from the command line, otherwise read the env file:
         // a local file that exists but does not parse is an error, not a missing key (review §2.9),
         // a remote file is fetched like `get -f URL` does (review §2.11)
@@ -40,6 +39,12 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
             })
         } else {
             HashMap::new()
+        };
+        // the key as typed, or its normalized name if the file has no such key, like `set` and `del`
+        let key_name = if entries.contains_key(key_arg) {
+            key_arg.to_string()
+        } else {
+            adjust_env_key(key_arg, &env_file)
         };
         let private_key = private_key_for_env_items(&env_file, &entries);
         // never print the ciphertext as if it were the value, see review #4

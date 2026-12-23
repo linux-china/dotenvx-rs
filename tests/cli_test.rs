@@ -671,6 +671,79 @@ fn del_removes_key_and_reports_missing_key() {
     assert!(stderr(&output).contains("not found"));
 }
 
+/// `get` / `set` / `del` find a key as it is written in the file, lower-case or with a `.`, instead
+/// of only looking for its upper-case name
+#[test]
+fn get_set_del_find_keys_as_written_in_the_file() {
+    let sb = Sandbox::new();
+    let content = "db_host=localhost\nexport db.port=5432\ndb_password=old\nPORT=1\n";
+    sb.write(".env", content);
+    assert_eq!(sb.ok(&["get", "db_host"]).trim(), r#"db_host="localhost""#);
+    assert_eq!(sb.ok(&["get", "db.port", "--format", "raw"]).trim(), "5432");
+    // the upper-case name is still found when the file has no such key as typed
+    assert_eq!(sb.ok(&["get", "port"]).trim(), r#"PORT="1""#);
+
+    // `set` updates the entry instead of adding an upper-case duplicate next to the old value
+    sb.ok(&["set", "--plain", "db_host", "example.com"]);
+    sb.ok(&["set", "--plain", "db.port", "6543"]);
+    sb.ok(&["set", "db_password", "s3cr3t"]);
+    sb.ok(&["set", "--plain", "port", "2"]);
+    let updated = sb.read(".env");
+    let (_, body) = updated.split_once("db_host=").unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 4, "{updated}");
+    assert_eq!(lines[0], r#""example.com""#);
+    assert_eq!(lines[1], r#"export db.port="6543""#);
+    assert!(
+        lines[2].starts_with(r#"db_password="encrypted:"#),
+        "{updated}"
+    );
+    assert_eq!(lines[3], r#"PORT="2""#);
+    assert_eq!(
+        sb.ok(&["get", "db_password", "--format", "raw"]).trim(),
+        "s3cr3t"
+    );
+    // a new key is normalized
+    sb.ok(&["set", "--plain", "new.key-a", "v"]);
+    assert!(sb.read(".env").ends_with("\nNEW_KEY_A=\"v\"\n"));
+
+    for key in ["db_host", "db.port", "db_password", "port", "new.key-a"] {
+        sb.ok(&["del", key]);
+    }
+    let rest = sb.read(".env");
+    assert!(
+        rest.lines()
+            .all(|line| line.is_empty() || line.starts_with(['#', 'D'])),
+        "{rest}"
+    );
+}
+
+#[test]
+fn key_as_typed_wins_over_its_upper_case_name() {
+    let sb = Sandbox::new();
+    sb.write(".env", "DB_HOST=upper\ndb_host=lower\n");
+    assert_eq!(
+        sb.ok(&["get", "db_host", "--format", "raw"]).trim(),
+        "lower"
+    );
+    assert_eq!(
+        sb.ok(&["get", "DB_HOST", "--format", "raw"]).trim(),
+        "upper"
+    );
+    sb.ok(&["del", "db_host"]);
+    assert_eq!(sb.read(".env"), "DB_HOST=upper\n");
+}
+
+/// `export db.port=...` is not valid in a shell, so `set --stdout` prints the normalized name
+#[test]
+fn set_stdout_prints_a_name_the_shell_accepts() {
+    let sb = Sandbox::new();
+    sb.write(".env", "db_host=a\ndb.port=1\n");
+    let export = |key| sb.ok(&["set", "--stdout", "--plain", key, "x"]);
+    assert_eq!(export("db_host").trim(), "export db_host='x'");
+    assert_eq!(export("db.port").trim(), "export DB_PORT='x'");
+}
+
 // ---------------------------------------------------------------- encrypt / decrypt
 
 #[test]

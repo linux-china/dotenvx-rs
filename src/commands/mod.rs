@@ -1157,6 +1157,20 @@ pub fn entry_span(env_file: &str, lines: &[&str], start: usize) -> usize {
     entry_line_count(env_file, lines, start).clamp(1, lines.len() - start)
 }
 
+/// Whether an entry of `content` defines `key`; continuation lines of multi-line values are skipped.
+pub fn content_defines_key(env_file: &str, content: &str, key: &str) -> bool {
+    let (lines, _) = split_lines(content);
+    let mut i = 0;
+    while i < lines.len() {
+        let body = strip_embedded_pair_prefix(env_file, lines[i]);
+        if split_assignment(env_file, body).is_some_and(|(_, name, _)| name == key) {
+            return true;
+        }
+        i += entry_span(env_file, &lines, i);
+    }
+    false
+}
+
 /// 删除 `content` 中所有定义了 `key` 的条目（包括多行值的续行），保留其余行的换行符。
 /// 没有找到 `key` 时返回 `None`。
 pub fn remove_key_entries(content: &str, env_file: &str, key: &str) -> Option<String> {
@@ -1690,6 +1704,28 @@ pub fn adjust_env_key(key: &str, env_file: &str) -> String {
         key.to_string()
     }
 }
+
+/// The key that the `key` argument of `set` / `del` names in `content`, the text of `env_file`: the
+/// key as typed if the file has it, since the keys of a dotenv file may be lower-case or contain a
+/// `.`, otherwise the name normalized by [`adjust_env_key`]. Returns the error message if that name
+/// is not valid.
+pub fn resolve_env_key(key: &str, env_file: &str, content: &str) -> Result<String, String> {
+    // an existing key may contain a `.`: the parser accepts it, `validate_key_name` does not
+    if validate_key_name(&key.replace('.', "_"), env_file)
+        && content_defines_key(env_file, content, key)
+    {
+        return Ok(key.to_string());
+    }
+    let key = adjust_env_key(key, env_file);
+    if validate_key_name(&key, env_file) {
+        Ok(key)
+    } else {
+        Err(format!(
+            "Invalid key name: '{key}'. Key names must start with a letter or underscore and can only contain letters, numbers, and underscores."
+        ))
+    }
+}
+
 /// The `--keys` glob patterns given on the command line, see [`compile_key_patterns`].
 #[derive(Debug)]
 pub struct KeyPatterns {
@@ -2899,6 +2935,35 @@ mod tests {
             adjust_env_key("db.password", "application.properties"),
             "db.password"
         );
+    }
+
+    #[test]
+    fn test_resolve_env_key() {
+        let content =
+            "db_host=1\nexport db.port = 2\nMSG=\"a\nin_value=b\"\n# old_key=3\nB64=ab==\n";
+        let resolve = |key: &str| resolve_env_key(key, ".env", content);
+        // a key of the file is used as typed
+        assert_eq!(resolve("db_host").unwrap(), "db_host");
+        assert_eq!(resolve("db.port").unwrap(), "db.port");
+        // otherwise it is normalized, also when only another spelling is in the file
+        assert_eq!(resolve("DB_HOST").unwrap(), "DB_HOST");
+        assert_eq!(resolve("db-host").unwrap(), "DB_HOST");
+        assert_eq!(resolve("new.key").unwrap(), "NEW_KEY");
+        // continuation lines and comments define no key
+        assert_eq!(resolve("in_value").unwrap(), "IN_VALUE");
+        assert_eq!(resolve("old_key").unwrap(), "OLD_KEY");
+        // text that only looks like the start of a line is not a key
+        for invalid_key in ["", "1KEY", "# old_key", "B64=ab", "export db.port"] {
+            let error = resolve(invalid_key).unwrap_err();
+            assert!(error.contains("Invalid key name"), "{invalid_key}: {error}");
+        }
+        // embedded pairs, and `.properties` keys, which are never normalized
+        let resolve = resolve_env_key;
+        assert_eq!(
+            resolve("db_host", "a.sh", "# db_host=1").unwrap(),
+            "db_host"
+        );
+        assert_eq!(resolve("a.b", "a.properties", "").unwrap(), "a.b");
     }
 
     #[test]

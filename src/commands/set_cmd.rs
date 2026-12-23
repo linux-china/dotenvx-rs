@@ -3,8 +3,8 @@ use crate::commands::framework::detect_framework;
 use crate::commands::{
     adjust_env_key, create_env_file, dotenv_double_quote, get_env_file_arg,
     get_or_create_public_key_for_file, get_public_key_for_file, is_plain_key, is_properties_file,
-    is_sensitive_key, line_ending_of, properties_escape, replace_key_entries,
-    resign_env_file_if_signed, shell_single_quote, update_env_file, validate_key_name,
+    is_sensitive_key, is_valid_env_key, line_ending_of, properties_escape, replace_key_entries,
+    resign_env_file_if_signed, resolve_env_key, shell_single_quote, update_env_file,
 };
 use arboard::Clipboard;
 use clap::ArgMatches;
@@ -86,13 +86,6 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
         eprintln!("Error: Value cannot be empty, please provide a value.");
         std::process::exit(1);
     }
-    let key = adjust_env_key(&key_arg, &env_file);
-    if !validate_key_name(&key, &env_file) {
-        eprintln!(
-            "Invalid key name: '{key}'. Key names must start with a letter or underscore and can only contain letters, numbers, and underscores."
-        );
-        std::process::exit(1);
-    }
     let is_stdout = command_matches.get_flag("stdout");
     // gofr reads `configs/.env*`: adjust the path before anything is computed from it
     if !is_stdout
@@ -103,8 +96,6 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
         env_file = format!("configs/{env_file}");
     }
     let env_file_exists = Path::new(&env_file).exists();
-    // encrypt the value or not based on the existing .env file content
-    let mut encrypt_mode = is_sensitive_key(&key);
     let mut env_file_content = String::new();
     if env_file_exists {
         // a read failure must not be mistaken for an empty file, see review B9
@@ -115,11 +106,14 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
                 std::process::exit(1);
             }
         };
-        // if encrypt_mode is false, check if the file contains any encrypted values
-        if !encrypt_mode {
-            encrypt_mode = env_file_content.contains("encrypted:");
-        }
     }
+    // an existing key keeps its spelling, only a new key is normalized
+    let key = resolve_env_key(&key_arg, &env_file, &env_file_content).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    // encrypt a sensitive key, and any key if the file already contains encrypted values
+    let mut encrypt_mode = is_sensitive_key(&key) || env_file_content.contains("encrypted:");
     // a key containing `_plain` (case-insensitive) stays in plaintext, like in `encrypt`
     if is_plain_key(&key) {
         encrypt_mode = false;
@@ -147,6 +141,12 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
             encrypt_or_exit(&public_key, &value)
         } else {
             value
+        };
+        // the shell rejects an existing key with a `.`: export its normalized name
+        let key = if is_valid_env_key(&key) {
+            key
+        } else {
+            adjust_env_key(&key, &env_file)
         };
         println!("export {key}={}", shell_single_quote(&stored_value));
         return;

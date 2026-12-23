@@ -1,6 +1,5 @@
 use crate::commands::{
-    FileKind, adjust_env_key, get_env_file_arg, remove_key_entries, resign_env_file_if_signed,
-    validate_key_name,
+    FileKind, get_env_file_arg, remove_key_entries, resign_env_file_if_signed, resolve_env_key,
 };
 use clap::ArgMatches;
 use std::fs;
@@ -16,13 +15,6 @@ pub fn del_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let key_arg = command_matches
         .get_one::<String>("key")
         .map(|s| s.to_string());
-    let key = adjust_env_key(&key_arg.unwrap(), &env_file);
-    if !validate_key_name(&key, &env_file) {
-        eprintln!(
-            "Invalid key name: '{key}'. Key names must start with a letter or underscore and can only contain letters, numbers, and underscores."
-        );
-        std::process::exit(1);
-    }
     let env_file_exists = Path::new(&env_file).exists();
     let mut env_file_content = String::new();
     if env_file_exists {
@@ -35,6 +27,11 @@ pub fn del_command(command_matches: &ArgMatches, profile: &Option<String>) {
             }
         };
     }
+    let key =
+        resolve_env_key(&key_arg.unwrap(), &env_file, &env_file_content).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
     if let Some(new_content) = remove_key_entries(&env_file_content, &env_file, &key) {
         if let Err(e) = crate::commands::write_env_file(&env_file, new_content) {
             eprintln!("Error: failed to write {env_file}: {e}");
