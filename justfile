@@ -47,7 +47,7 @@ decrypt:
     cargo run --bin dotenvx -- decrypt --stdout
 
 decrypt-export:
-    cargo run --bin dotenvx -- decrypt --export
+    cargo run --bin dotenvx -- decrypt --stdout --format shell
 
 keypair:
     cargo run --bin dotenvx -- keypair -f .env.example
