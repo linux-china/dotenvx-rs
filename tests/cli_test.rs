@@ -3800,6 +3800,47 @@ fn get_to_closed_pipe_does_not_panic() {
     }
 }
 
+/// `encrypt`, `verify`, `rotate` and `sync` color their messages only when the other commands do:
+/// they used to write ANSI codes to pipes and log files too, even with `NO_COLOR` or `--no-color`
+#[test]
+fn messages_are_not_colored_when_piped() {
+    let sb = Sandbox::new();
+    sb.write(".env", "API_KEY=abc\n");
+    sb.write("tampered.env", "API_KEY=abc\n");
+    sb.ok(&["encrypt", "--sign", "-f", "tampered.env"]);
+    let tampered = sb.read("tampered.env") + "ADDED=1\n";
+    sb.write("tampered.env", &tampered);
+    // (arguments, exit code), every command runs twice: piped, then with forced colors
+    let cases: [(&[&str], i32); 7] = [
+        (&["encrypt", "--sign"], 0),
+        (&["encrypt"], 0),
+        (&["verify"], 0),
+        (&["verify", "-f", "tampered.env"], 1),
+        (&["rotate"], 0),
+        (&["sync", ".env", ".env"], 0),
+        (&["sync", "missing.env", ".env"], 1),
+    ];
+    for (args, code) in cases {
+        let run = |force_color: bool| {
+            let mut cmd = sb.command(args);
+            cmd.env_remove("NO_COLOR").env_remove("CLICOLOR_FORCE");
+            if force_color {
+                cmd.env("CLICOLOR_FORCE", "1");
+            }
+            let output = cmd.output().unwrap();
+            let all = format!("{}{}", stdout(&output), stderr(&output));
+            assert_eq!(output.status.code(), Some(code), "{args:?}: {all}");
+            all
+        };
+        let piped = run(false);
+        assert!(!piped.trim().is_empty(), "{args:?} printed nothing");
+        assert!(!piped.contains('\x1b'), "{args:?}: {piped:?}");
+        // still colored on request
+        let forced = run(true);
+        assert!(forced.contains('\x1b'), "{args:?}: {forced:?}");
+    }
+}
+
 /// review §3.7: `diff`/`doctor` in a deleted working directory print an error and exit with 1
 /// instead of panicking on `current_dir().unwrap()`
 #[cfg(target_os = "linux")]

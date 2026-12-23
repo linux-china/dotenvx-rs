@@ -10,7 +10,7 @@ use crate::commands::{
     should_encrypt, split_assignment, write_key_pair, write_private_key_to_file,
 };
 use clap::ArgMatches;
-use colored_json::Paint;
+use colored::Colorize;
 use dotenvx_rs::common::get_profile_name_from_file;
 use dotenvx_rs::raw_env::raw_value_of_plaintext;
 use std::collections::{HashMap, HashSet};

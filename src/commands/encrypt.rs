@@ -9,7 +9,7 @@ use crate::commands::{
     write_public_key_to_file,
 };
 use clap::ArgMatches;
-use colored_json::Paint;
+use colored::Colorize;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 

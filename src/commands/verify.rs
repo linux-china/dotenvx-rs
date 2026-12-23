@@ -2,7 +2,7 @@ use crate::commands::get_env_file_arg;
 use crate::commands::is_public_key_name;
 use crate::commands::model::EnvFile;
 use clap::ArgMatches;
-use colored_json::Paint;
+use colored::Colorize;
 
 pub fn verify_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let env_file = get_env_file_arg(command_matches, profile);
