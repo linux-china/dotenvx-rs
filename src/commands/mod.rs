@@ -1678,6 +1678,22 @@ pub fn content_has_public_key_for_file(content: &str, env_file: &str) -> bool {
     })
 }
 
+/// Whether the entry `key` holds the public key that the values of `env_file` are encrypted with, by
+/// the rule of [`read_public_key_from_file`]: it has the file's own name, or it is the only public
+/// key that `content` declares.
+pub fn is_public_key_of_file(key: &str, env_file: &str, content: &str) -> bool {
+    if public_key_names_for_file(env_file).iter().any(|n| n == key) {
+        return true;
+    }
+    let mut declared = content
+        .lines()
+        .filter_map(|line| split_assignment(env_file, line))
+        .map(|(_, name, _)| name)
+        .filter(|name| is_public_key_name(name))
+        .peekable();
+    declared.peek().is_some() && declared.all(|name| name == key)
+}
+
 /// Value of `key` in `content`, the line is matched by the file type of `env_file`:
 /// `.properties` accepts `K=v`, `K: v` and `K v` (review §2.8).
 fn get_key_value_in_file_content(content: &str, env_file: &str, key: &str) -> Option<String> {
@@ -2935,6 +2951,25 @@ mod tests {
             adjust_env_key("db.password", "application.properties"),
             "db.password"
         );
+    }
+
+    #[test]
+    fn test_is_public_key_of_file() {
+        let prod = "DOTENV_PUBLIC_KEY_PROD";
+        // the file's own name, declared or not
+        assert!(is_public_key_of_file("DOTENV_PUBLIC_KEY", ".env", ""));
+        assert!(is_public_key_of_file(prod, "app/.env.prod", "A=1"));
+        // another name counts only if it is the only public key of the file
+        assert!(!is_public_key_of_file(prod, ".env", "A=1"));
+        assert!(is_public_key_of_file(
+            prod,
+            ".env",
+            "A=1\nDOTENV_PUBLIC_KEY_PROD=x"
+        ));
+        for other in ["DOTENV_PUBLIC_KEY=y", "export DOTENV_PUBLIC_KEY_DEV=y"] {
+            let content = format!("DOTENV_PUBLIC_KEY_PROD=x\n{other}");
+            assert!(!is_public_key_of_file(prod, ".env", &content), "{other}");
+        }
     }
 
     #[test]

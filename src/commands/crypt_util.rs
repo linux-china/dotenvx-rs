@@ -80,6 +80,17 @@ pub fn check_sk_hex(sk_hex: &str) -> &str {
     }
 }
 
+/// `public_key_hex` as it is written in env files: 33 bytes (compressed) in lower-case hex. `None` if
+/// it is not a public key.
+pub fn normalize_public_key(public_key_hex: &str) -> Option<String> {
+    let pk_bytes = hex::decode(public_key_hex.trim()).ok()?;
+    if pk_bytes.len() != 33 {
+        return None;
+    }
+    let pk = PublicKey::parse_slice(&pk_bytes, None).ok()?;
+    Some(hex::encode(pk.serialize_compressed()))
+}
+
 pub fn encrypt_env_item(
     public_key: &str,
     value_plain: &str,

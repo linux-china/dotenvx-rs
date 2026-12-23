@@ -1,9 +1,10 @@
-use crate::commands::crypt_util::encrypt_env_item;
+use crate::commands::crypt_util::{encrypt_env_item, normalize_public_key};
 use crate::commands::framework::detect_framework;
 use crate::commands::{
     adjust_env_key, create_env_file, dotenv_double_quote, get_env_file_arg,
-    get_or_create_public_key_for_file, get_public_key_for_file, is_plain_key, is_properties_file,
-    is_sensitive_key, is_valid_env_key, line_ending_of, properties_escape, replace_key_entries,
+    get_or_create_public_key_for_file, get_public_key_for_file, get_public_key_name_for_file,
+    is_plain_key, is_properties_file, is_public_key_name, is_public_key_of_file, is_sensitive_key,
+    is_valid_env_key, line_ending_of, properties_escape, replace_key_entries,
     resign_env_file_if_signed, resolve_env_key, shell_single_quote, update_env_file,
 };
 use arboard::Clipboard;
@@ -15,7 +16,7 @@ use std::{fs, io};
 pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let mut env_file = get_env_file_arg(command_matches, profile);
     let key_arg: String;
-    let value: String;
+    let mut value: String;
     if let Some(key) = command_matches.get_one::<String>("key") {
         key_arg = key.to_string();
         let value_arg = command_matches
@@ -125,6 +126,23 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
     if command_matches.get_flag("encrypt") {
         encrypt_mode = true;
     }
+    // a public key always stays in plaintext, like in `encrypt`: an encrypted one makes the file unusable
+    let is_public_key = is_public_key_name(&key);
+    if is_public_key {
+        // the value is not printed, it may be a private key pasted by mistake
+        value = normalize_public_key(&value).unwrap_or_else(|| {
+            eprintln!(
+                "Error: the value of {key} is not a valid public key: expected 66 hex characters starting with 02 or 03."
+            );
+            std::process::exit(1);
+        });
+        if command_matches.get_flag("encrypt") {
+            eprintln!(
+                "Warning: --encrypt is ignored, {key} is a public key and stays in plaintext."
+            );
+        }
+        encrypt_mode = false;
+    }
 
     if is_stdout {
         // read-only: never generate or write a key pair in stdout mode
@@ -152,11 +170,16 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
         return;
     }
 
-    let public_key = match get_or_create_public_key_for_file(&env_file) {
-        Ok(public_key) => public_key,
-        Err(e) => {
-            eprintln!("Error: failed to get public key for {env_file}: {e}");
-            std::process::exit(1);
+    let public_key = if is_public_key && is_public_key_of_file(&key, &env_file, &env_file_content) {
+        // no lookup: it would generate an unused key pair, or read the invalid key being replaced
+        value.clone()
+    } else {
+        match get_or_create_public_key_for_file(&env_file) {
+            Ok(public_key) => public_key,
+            Err(e) => {
+                eprintln!("Error: failed to get public key for {env_file}: {e}");
+                std::process::exit(1);
+            }
         }
     };
     let stored_value = if encrypt_mode {
@@ -174,14 +197,9 @@ pub fn set_command(command_matches: &ArgMatches, profile: &Option<String>) {
         adjust_pair_for_file(&env_file, format!("{export}{key}={quoted_value}"))
     };
     if !env_file_exists {
-        // create .env file if it does not exist
-        create_env_file(
-            &env_file,
-            &public_key,
-            Some(&make_pair(false)),
-            &None,
-            &None,
-        );
+        // create .env file if it does not exist, its header already declares the file's public key
+        let pair = (key != get_public_key_name_for_file(&env_file)).then(|| make_pair(false));
+        create_env_file(&env_file, &public_key, pair.as_deref(), &None, &None);
         println!(
             "Added {key} to {env_file} with {} mode",
             if encrypt_mode { "encrypted" } else { "plain" }

@@ -3503,6 +3503,105 @@ fn del_and_set_skip_continuation_lines_of_other_entries() {
     );
 }
 
+/// `DOTENV_PUBLIC_KEY` contains `key`: `set` used to encrypt it as a sensitive value, and every later
+/// write failed with `Invalid character 'n' at position 1`
+#[test]
+fn set_keeps_public_key_in_plaintext() {
+    let pk = public_key_of(&"11".repeat(32));
+    let sb = Sandbox::new();
+    sb.write(".env", "A=1\n");
+    sb.ok(&["set", "API_KEY", "one"]);
+    let own_pk = raw_value(&sb.read(".env"), "DOTENV_PUBLIC_KEY").unwrap();
+    let before = sb.read(".env");
+    // surrounding spaces and upper-case hex are normalized
+    let typed = format!(" {} ", own_pk.to_uppercase());
+    for args in [
+        &["set", "DOTENV_PUBLIC_KEY", &own_pk][..],
+        &["set", "DOTENV_PUBLIC_KEY", &typed],
+        &["set", "--encrypt", "DOTENV_PUBLIC_KEY", &own_pk],
+    ] {
+        sb.ok(args);
+        assert_eq!(sb.read(".env"), before, "{args:?}");
+    }
+    sb.ok(&["set", "OTHER_KEY", "two"]);
+    assert!(sb.ok(&["get", "API_KEY"]).contains("one"));
+    assert!(sb.ok(&["get", "OTHER_KEY"]).contains("two"));
+
+    // the key of another profile does not replace the file's own key
+    sb.ok(&["set", "DOTENV_PUBLIC_KEY_PROD", &pk]);
+    let content = sb.read(".env");
+    assert_eq!(raw_value(&content, "DOTENV_PUBLIC_KEY"), Some(own_pk));
+    assert_eq!(
+        raw_value(&content, "DOTENV_PUBLIC_KEY_PROD"),
+        Some(pk.clone())
+    );
+
+    // a public key that an older version encrypted can be set again
+    sb.write(
+        ".env",
+        "DOTENV_PUBLIC_KEY=\"encrypted:BAHJsqOdqO0z\"\nA=1\n",
+    );
+    sb.ok(&["set", "DOTENV_PUBLIC_KEY", &pk]);
+    assert_eq!(
+        sb.read(".env"),
+        format!("DOTENV_PUBLIC_KEY=\"{pk}\"\nA=1\n")
+    );
+
+    let out = sb.ok(&["set", "--stdout", "DOTENV_PUBLIC_KEY", &pk]);
+    assert_eq!(out, format!("export DOTENV_PUBLIC_KEY='{pk}'\n"));
+}
+
+/// The public key being set is the file's key: no other key pair is generated for the file
+#[test]
+fn set_public_key_does_not_generate_key_pair() {
+    let pk = public_key_of(&"11".repeat(32));
+    for (file, content, key) in [
+        (".env", None, "DOTENV_PUBLIC_KEY"),
+        (".env", Some("A=1\n"), "DOTENV_PUBLIC_KEY"),
+        (".env.prod", None, "DOTENV_PUBLIC_KEY_PROD"),
+        ("application.properties", Some("a=1\n"), "dotenv.public.key"),
+    ] {
+        let sb = Sandbox::new();
+        if let Some(content) = content {
+            sb.write(file, content);
+        }
+        sb.ok(&["set", "-f", file, key, &pk]);
+        let text = sb.read(file);
+        assert_eq!(raw_value(&text, key), Some(pk.clone()), "{file}: {text}");
+        assert_eq!(text.matches(key).count(), 1, "{file}: {text}");
+        assert!(!sb.path(".env.keys").exists(), "{file}");
+        // later values are encrypted with that key
+        sb.ok(&["set", "-f", file, "api_token", "x"]);
+        assert!(sb.read(file).contains("encrypted:"), "{file}");
+        assert!(!sb.path(".env.keys").exists(), "{file}");
+    }
+}
+
+#[test]
+fn set_rejects_invalid_public_key() {
+    let private_key = "11".repeat(32);
+    // no curve point has this x coordinate
+    let not_a_point = format!("02{}", "ff".repeat(32));
+    let sb = Sandbox::new();
+    sb.write(".env", "A=1\n");
+    for value in ["nonsense", &private_key, &not_a_point] {
+        for args in [
+            &["set", "DOTENV_PUBLIC_KEY", value][..],
+            &["set", "--plain", "DOTENV_PUBLIC_KEY", value],
+            &["set", "--stdout", "DOTENV_PUBLIC_KEY", value],
+        ] {
+            let output = sb.run(args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+            assert!(err.contains("not a valid public key"), "{args:?}: {err}");
+            // it may be a private key pasted by mistake
+            assert!(!err.contains(value), "{args:?}: {err}");
+            assert_eq!(sb.read(".env"), "A=1\n");
+            assert!(!sb.path(".env.keys").exists());
+        }
+    }
+}
+
 #[test]
 fn encrypt_decrypt_keep_crlf_line_endings() {
     let sb = Sandbox::new();
