@@ -13,14 +13,19 @@ use std::collections::HashMap;
 pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
     let key_arg = command_matches.get_one::<String>("key").map(|s| s.as_str());
     let env_file = get_env_file_arg(command_matches, profile);
-    let default_format = "text".to_owned();
+    // python-dotenvx runs `dotenvx get -pp` and parses the output as JSON. Our JSON is always pretty
+    // printed, so the flag only has to select the format
+    let default_format = if command_matches.get_flag("pretty-print") {
+        "json".to_owned()
+    } else {
+        "text".to_owned()
+    };
     let format = command_matches
         .get_one::<String>("format")
         .unwrap_or(&default_format);
     // `shell` is for loading: `$VAR` references are expanded like `run` does, the other formats
     // show the values as written
     let is_shell = format == "shell";
-    let is_env_override = true; // command_matches.get_flag("override");
     // if a key is provided, we read the .env file and print the value of the key
     // an IndexMap: `KEY` comes before `KEY_PASSWORD`, all entries in file order (review §3.17)
     let mut decrypted_entries: IndexMap<String, String> = IndexMap::new();
@@ -94,11 +99,7 @@ pub fn get_command(command_matches: &ArgMatches, profile: &Option<String>) {
             }
         };
 
-        if !is_env_override && let Ok(env_plain_value) = std::env::var(key_name.clone()) {
-            decrypted_entries.insert(key_name.clone(), env_plain_value.clone());
-        } else {
-            decrypted_entries.insert(key_name.clone(), plain_value.clone());
-        }
+        decrypted_entries.insert(key_name.clone(), plain_value.clone());
         if plain_value.starts_with("otpauth://totp") {
             // an invalid TOTP URL is an error, not an empty password (review §3.14)
             let otp_password = generate_totp_password(&plain_value).unwrap_or_else(|e| {

@@ -106,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // check "-pp" for decryption to be compatible with python-dotenvx
     normalize_pretty_print_arg(&mut raw_args);
-    let matches = app.get_matches_from(raw_args);
+    let matches = app.clone().get_matches_from(raw_args);
     // check no-color flag
     if matches.get_flag("no-color") {
         unsafe {
@@ -153,6 +153,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
+    } else {
+        // nothing to do, e.g. `dotenvx` or `dotenvx -p dev`: clap prints the help to stderr and exits
+        // with 2, like for any other missing argument
+        app.arg_required_else_help(true)
+            .get_matches_from(["dotenvx"]);
     }
     Ok(())
 }

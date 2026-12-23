@@ -882,6 +882,29 @@ fn encrypt_and_set_other_dir_file_save_private_key_next_to_it() {
     );
 }
 
+/// A `.env.keys` created in a subdirectory is ignored by the `.gitignore` at the root of the
+/// repository, whichever directory the command runs in.
+#[test]
+fn new_env_keys_in_a_subdirectory_is_added_to_the_root_gitignore() {
+    for (cwd, env_file) in [("", "svc/.env"), ("svc", ".env"), ("web", "../svc/.env")] {
+        let sb = Sandbox::new();
+        fs::create_dir(sb.path(".git")).unwrap();
+        fs::create_dir(sb.path("web")).unwrap();
+        sb.write(".gitignore", "target\n");
+        sb.write("svc/.env", "DB_PASSWORD=pass1\n");
+        let output = sb
+            .command(["encrypt", "-f", env_file])
+            .current_dir(sb.path(cwd))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{cwd}: {}", stderr(&output));
+        assert!(sb.path("svc/.env.keys").is_file(), "{cwd}");
+        assert_eq!(sb.read(".gitignore"), "target\n.env.keys\n", "{cwd}");
+        assert!(!sb.path("svc/.gitignore").exists(), "{cwd}");
+        assert!(!sb.path("web/.gitignore").exists(), "{cwd}");
+    }
+}
+
 #[test]
 fn encrypt_already_encrypted_file_reports_no_changes() {
     let sb = Sandbox::new();
@@ -2563,6 +2586,182 @@ fn keypair_remove_deletes_key_from_global_store() {
     let store = fs::read_to_string(sb.dotenvx_dir().join(".env.keys.json")).unwrap();
     assert!(!store.contains(public_key.as_str()), "{store}");
     assert_eq!(sb.run(&["keypair", public_key]).status.code(), Some(1));
+}
+
+/// A missing key used to be printed as an empty value with exit code 0, so a script could not tell
+/// it from a key pair, and `eval` exported an empty private key.
+#[test]
+fn keypair_without_key_pair_exits_with_error() {
+    let sb = Sandbox::new();
+    let assert_missing = |expected: &str| {
+        for args in [
+            &["keypair"][..],
+            &["keypair", "--format", "shell"],
+            &["keypair", "--dump"],
+        ] {
+            let output = sb.run(args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+            assert!(stdout(&output).is_empty(), "{args:?}: {}", stdout(&output));
+            assert!(
+                err.contains("no key pair found for .env"),
+                "{args:?}: {err}"
+            );
+            assert!(err.contains(expected), "{args:?}: {err}");
+        }
+    };
+    // neither key
+    assert_missing("DOTENV_PRIVATE_KEY");
+    // only the public key: the error names it
+    let (_, pk) = ecies::utils::generate_keypair();
+    let pk_hex = hex::encode(pk.serialize_compressed());
+    let content = format!("DOTENV_PUBLIC_KEY=\"{pk_hex}\"\nA=1\n");
+    sb.write(".env", &content);
+    assert_missing(&pk_hex);
+    assert_eq!(sb.read(".env"), content);
+    assert!(!sb.path(".env.keys").exists());
+}
+
+/// A key store that can't be read used to be listed as `No key pairs found.`, as if the private
+/// keys were lost.
+#[test]
+fn keypair_reports_broken_key_store() {
+    let sb = Sandbox::new();
+    // no key store yet: there really are no keys
+    assert!(sb.ok(&["keypair", "--all"]).contains("No key pairs found"));
+
+    let (_, pk) = ecies::utils::generate_keypair();
+    let pk_hex = hex::encode(pk.serialize_compressed());
+    sb.write(".env", &format!("DOTENV_PUBLIC_KEY=\"{pk_hex}\"\n"));
+    let store = sb.dotenvx_dir().join(".env.keys.json");
+    fs::create_dir_all(sb.dotenvx_dir()).unwrap();
+    let secret = "0123456789abcdef";
+    for content in [
+        String::new(),
+        format!(r#"{{"version": "0.1.0", "keys": {{"{pk_hex}": {{"private_key": "{secret}""#),
+        // valid JSON of the wrong type: serde quotes the value in its message
+        format!(r#"{{"{pk_hex}": "{secret}"}}"#),
+        format!(r#"{{"version": "0.1.0", "metadata": {{}}, "keys": {{"{pk_hex}": "{secret}"}}}}"#),
+    ] {
+        fs::write(&store, &content).unwrap();
+        for args in [
+            &["keypair", "--all"][..],
+            &["keypair", &pk_hex],
+            // the lookup of the private key skips the broken store
+            &["keypair"],
+        ] {
+            let output = sb.run(args);
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {err}");
+            assert!(stdout(&output).is_empty(), "{args:?}: {}", stdout(&output));
+            assert!(
+                err.contains("Failed to parse") && err.contains(".env.keys.json"),
+                "{args:?}: {err}"
+            );
+            assert!(!err.contains(secret), "{args:?}: {err}");
+        }
+        assert_eq!(fs::read_to_string(&store).unwrap(), content);
+    }
+    // an I/O error, like a missing permission
+    fs::remove_file(&store).unwrap();
+    fs::create_dir(&store).unwrap();
+    let output = sb.run(&["keypair", "--all"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("Failed to read"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+// ---------------------------------------------------------------- command line
+
+/// An unknown `--format` used to be printed in the default format without any notice.
+#[test]
+fn unknown_format_is_rejected() {
+    let sb = Sandbox::new();
+    sb.write(".env", "API_TOKEN=secret1\nDB_PORT=5432\n");
+    sb.ok(&["encrypt"]);
+    let encrypted = sb.read(".env");
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["get"], &["text", "json", "shell", "csv", "raw"]),
+        (
+            &["get", "DB_PORT"],
+            &["text", "json", "shell", "csv", "raw"],
+        ),
+        (&["decrypt"], &["text", "json", "shell", "csv", "raw"]),
+        (&["keypair"], &["json", "shell"]),
+        (&["diff", "DB_PORT"], &["text", "csv"]),
+    ];
+    for (command, formats) in cases {
+        let with_format = |format| [command, &["--format", format]].concat();
+        for format in formats {
+            assert!(!sb.ok(&with_format(format)).is_empty());
+        }
+        for format in ["yaml", "JSON", ""] {
+            let output = sb.run(&with_format(format));
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(2), "{command:?} {format}: {err}");
+            assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+            assert!(err.contains(&formats.join(", ")), "{command:?}: {err}");
+        }
+    }
+    assert_eq!(sb.read(".env"), encrypted);
+}
+
+/// python-dotenvx runs `dotenvx get -pp [-f FILE] [--overload]` and parses the output as JSON.
+#[test]
+fn get_pretty_print_is_json() {
+    let sb = Sandbox::new();
+    sb.write(".env", "API_TOKEN=secret1\nDB_PORT=5432\n");
+    sb.ok(&["encrypt"]);
+    let json = sb.ok(&["get", "--format", "json"]);
+    assert_eq!(parse_json(&json)["API_TOKEN"], "secret1");
+    for args in [
+        &["get", "-pp"][..],
+        &["get", "--pretty-print"],
+        &["get", "-pp", "-f", ".env", "--overload"],
+        &["get", "-pp", "--all", "--override"],
+    ] {
+        assert_eq!(sb.ok(args), json, "{args:?}");
+    }
+    assert_eq!(
+        parse_json(&sb.ok(&["get", "DB_PORT", "-pp"]))["DB_PORT"],
+        "5432"
+    );
+    // an explicit format wins, and without the flag the default is still text
+    let raw = sb.ok(&["get", "DB_PORT", "-pp", "--format", "raw"]);
+    assert_eq!(raw.trim(), "5432");
+    assert_eq!(sb.ok(&["get", "DB_PORT"]).trim(), r#"DB_PORT="5432""#);
+    // the file wins over the environment with and without `--override`
+    for args in [&["get", "DB_PORT"][..], &["get", "DB_PORT", "--override"]] {
+        let output = sb.command(args).env("DB_PORT", "1").output().unwrap();
+        assert_eq!(stdout(&output).trim(), r#"DB_PORT="5432""#, "{args:?}");
+    }
+}
+
+/// Without a sub-command nothing was printed at all, with exit code 0.
+#[test]
+fn missing_sub_command_prints_help() {
+    let sb = Sandbox::new();
+    let assert_help = |output: Output, usage: &str| {
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{err}");
+        assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+        assert!(err.contains(usage) && err.contains("Commands:"), "{err}");
+    };
+    for args in [&[][..], &["-p", "dev"], &["--no-color"]] {
+        assert_help(sb.run(args), "Usage: dotenvx ");
+        // mkey runs dotenvx, but prints its own help
+        let output = Command::new(env!("CARGO_BIN_EXE_mkey"))
+            .args(args)
+            .env("HOME", &sb.home)
+            .env("DOTENVX_DIR", sb.dotenvx_dir())
+            .output()
+            .unwrap();
+        assert_help(output, "Usage: mkey ");
+    }
+    assert!(sb.ok(&["--help"]).contains("Usage: dotenvx "));
 }
 
 // ---------------------------------------------------------------- global profiles

@@ -1,8 +1,8 @@
 use crate::commands::model::{DotenvxKeyStore, KeyPair};
 use crate::commands::{
-    EcKeyPair, OrExit, find_all_keys, get_env_file_arg, get_private_key, get_private_key_for_file,
-    get_private_key_name, get_public_key_for_file, get_public_key_name, keys_file_for_env_file,
-    write_key_pair, write_private_key_to_file, write_public_key_to_file,
+    EcKeyPair, OrExit, exit_with_error, find_all_keys, get_env_file_arg, get_private_key,
+    get_private_key_for_file, get_private_key_name, get_public_key_for_file, get_public_key_name,
+    keys_file_for_env_file, write_key_pair, write_private_key_to_file, write_public_key_to_file,
 };
 use clap::ArgMatches;
 use colored::Colorize;
@@ -22,7 +22,7 @@ pub fn keypair_command(command_matches: &ArgMatches, profile: &Option<String>) {
         list_all_pairs();
         return;
     } else if let Some(public_key) = command_matches.get_one::<String>("public-key") {
-        let all_pairs = find_all_keys();
+        let all_pairs = find_all_keys().unwrap_or_else(|e| exit_with_error(e));
         if let Some(key_pair) = all_pairs.get(public_key) {
             println!("export DOTENV_PUBLIC_KEY={}", key_pair.public_key);
             println!("export DOTENV_PRIVATE_KEY={}", key_pair.private_key);
@@ -45,12 +45,10 @@ pub fn keypair_command(command_matches: &ArgMatches, profile: &Option<String>) {
     // read the public key declared by the env file itself, fall back to the profile's key
     let public_key = get_public_key_for_file(&env_file);
     // private key verified against the file's public key (env var, .env.keys, global store)
-    let mut private_key: Option<String> = get_private_key_for_file(&env_file).ok();
-    if private_key.is_none() {
-        private_key = get_private_key(&profile_name).ok();
-    }
+    let private_key = get_private_key_for_file(&env_file)
+        .or_else(|e| get_private_key(&profile_name).map_err(|_| e));
     // check key pair validity
-    if let Some(private_key_hex) = &private_key
+    if let Ok(private_key_hex) = &private_key
         && let Ok(public_key_hex) = &public_key
     {
         let matched = EcKeyPair::from_secret_key(private_key_hex)
@@ -65,15 +63,23 @@ pub fn keypair_command(command_matches: &ArgMatches, profile: &Option<String>) {
             std::process::exit(1);
         }
     }
+    // a missing key is an error in every format: an empty value with exit code 0 can't be told from a
+    // key pair by a script, and `eval` would export an empty private key
+    let (public_key, private_key) = match (public_key, private_key) {
+        (Ok(public_key), Ok(private_key)) => (public_key, private_key),
+        (Err(e), _) | (_, Err(e)) => {
+            // the lookup skips a broken key store: say so, the key may well be in there
+            if let Err(store_error) = find_all_keys() {
+                eprintln!("Warning: {store_error}");
+            }
+            exit_with_error(format!("no key pair found for {env_file}: {e}"));
+        }
+    };
     // dump the public key to .env file and private key to the .env.keys file next to it
     if command_matches.get_flag("dump") {
-        let (Ok(public_key_hex), Some(private_key_hex)) = (&public_key, &private_key) else {
-            eprintln!("No key pair found for {env_file}");
-            std::process::exit(1);
-        };
-        let key_pair = KeyPair::new(public_key_hex, private_key_hex, &profile_name);
+        let key_pair = KeyPair::new(&public_key, &private_key, &profile_name);
         let keys_file = keys_file_for_env_file(&env_file);
-        if let Err(e) = write_public_key_to_file(&env_file, public_key_hex) {
+        if let Err(e) = write_public_key_to_file(&env_file, &public_key) {
             eprintln!("Failed to write public key to {env_file}: {e}");
             std::process::exit(1);
         }
@@ -89,20 +95,12 @@ pub fn keypair_command(command_matches: &ArgMatches, profile: &Option<String>) {
         return;
     }
     if format == "shell" {
-        println!(
-            "export {}=\"{}\"",
-            env_pub_key_name,
-            public_key.unwrap_or_else(|_| "".to_owned())
-        );
-        println!(
-            "export {}=\"{}\"",
-            env_private_key_name,
-            private_key.unwrap_or("".to_owned())
-        );
+        println!("export {env_pub_key_name}=\"{public_key}\"");
+        println!("export {env_private_key_name}=\"{private_key}\"");
     } else {
         let body = serde_json::json!({
-            env_pub_key_name: public_key.unwrap_or_else(|_| "".to_owned()),
-            env_private_key_name: private_key.unwrap_or("".to_owned()),
+            env_pub_key_name: public_key,
+            env_private_key_name: private_key,
         });
         println!("{}", to_colored_json_auto(&body).unwrap());
     }
@@ -152,7 +150,7 @@ fn remove_private_key(key: &str) {
 }
 
 fn list_all_pairs() {
-    let all_pairs = find_all_keys();
+    let all_pairs = find_all_keys().unwrap_or_else(|e| exit_with_error(e));
     if all_pairs.is_empty() {
         println!("No key pairs found.");
         return;
