@@ -26,7 +26,7 @@ pub fn build_dotenvx_app() -> Command {
         .arg(
             Arg::new("all")
                 .long("all")
-                .help("Include all variables from a .env file")
+                .help("Accepted for compatibility: all variables of the env file are printed anyway if no key is given")
                 .action(ArgAction::SetTrue),
         )
         .arg(Arg::new("key").help("key's name").index(1).required(false))
@@ -39,20 +39,23 @@ pub fn build_dotenvx_app() -> Command {
         .arg(
             Arg::new("format")
                 .long("format")
-                .help("format of the output (text, json, shell, csv, raw) (default: \"text\")")
+                .help("format of the output (default: \"text\", or \"json\" with --pretty-print)")
+                .value_parser(["text", "json", "shell", "csv", "raw"])
                 .num_args(1)
                 .required(false),
         )
         .arg(
             Arg::new("override")
                 .long("override")
-                .help("override existing env variables(always true)")
+                // the name in the official CLI, python-dotenvx passes it
+                .visible_alias("overload")
+                .help("Accepted for compatibility: the env file always overrides existing env variables")
                 .action(ArgAction::SetTrue),
         )
         .arg(
             Arg::new("pretty-print")
                 .long("pretty-print")
-                .help("pretty print output")
+                .help("Print pretty JSON if no --format is given (short: -pp)")
                 .action(ArgAction::SetTrue),
         );
     let set_command = Command::new("set")
@@ -171,7 +174,8 @@ pub fn build_dotenvx_app() -> Command {
         .arg(
             Arg::new("format")
                 .long("format")
-                .help("format of the output (text, shell, json, csv) (default: \"text\"), implies --stdout")
+                .help("format of the output (default: \"text\"), implies --stdout")
+                .value_parser(["text", "json", "shell", "csv", "raw"])
                 .num_args(1)
                 .required(false),
         )
@@ -207,7 +211,8 @@ pub fn build_dotenvx_app() -> Command {
         .arg(
             Arg::new("format")
                 .long("format")
-                .help("format of the output (json, shell) (default: \"json\")")
+                .help("format of the output (default: \"json\")")
+                .value_parser(["json", "shell"])
                 .num_args(1)
                 .required(false),
         )
@@ -344,7 +349,8 @@ pub fn build_dotenvx_app() -> Command {
         .arg(
             Arg::new("format")
                 .long("format")
-                .help("format of the output (text, csv) (default: text)")
+                .help("format of the output (default: \"text\")")
+                .value_parser(["text", "csv"])
                 .num_args(1)
                 .required(false),
         );

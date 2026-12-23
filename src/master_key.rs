@@ -217,7 +217,7 @@ pub fn build_global_keys_app() -> Command {
         .arg(
             Arg::new("all")
                 .long("all")
-                .help("include all machine envs as well")
+                .help("Accepted for compatibility: all variables of the env file are printed anyway if no key is given")
                 .action(ArgAction::SetTrue),
         )
         .arg(Arg::new("key").help("key's name").index(1).required(false))
@@ -230,20 +230,20 @@ pub fn build_global_keys_app() -> Command {
         .arg(
             Arg::new("format")
                 .long("format")
-                .help("format of the output (json, shell) (default: \"json\")")
+                .help("format of the output (text, json, shell, csv, raw) (default: \"text\", or \"json\" with --pretty-print)")
                 .num_args(1)
                 .required(false),
         )
         .arg(
             Arg::new("override")
                 .long("override")
-                .help("override existing env variables (by default, existing env vars take precedence over .env files)")
+                .help("Accepted for compatibility: the env file always overrides existing env variables")
                 .action(ArgAction::SetTrue),
         )
         .arg(
             Arg::new("pretty-print")
                 .long("pretty-print")
-                .help("pretty print output")
+                .help("Print pretty JSON if no --format is given")
                 .action(ArgAction::SetTrue),
         );
     let encrypt_command = Command::new("encrypt")
@@ -291,7 +291,7 @@ pub fn build_global_keys_app() -> Command {
         .arg(
             Arg::new("format")
                 .long("format")
-                .help("format of the output (text, shell, json, csv) (default: \"text\"), implies --stdout")
+                .help("format of the output (text, json, shell, csv, raw) (default: \"text\"), implies --stdout")
                 .num_args(1)
                 .required(false),
         )

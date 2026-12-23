@@ -2674,6 +2674,72 @@ fn keypair_reports_broken_key_store() {
     );
 }
 
+// ---------------------------------------------------------------- command line
+
+/// An unknown `--format` used to be printed in the default format without any notice.
+#[test]
+fn unknown_format_is_rejected() {
+    let sb = Sandbox::new();
+    sb.write(".env", "API_TOKEN=secret1\nDB_PORT=5432\n");
+    sb.ok(&["encrypt"]);
+    let encrypted = sb.read(".env");
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["get"], &["text", "json", "shell", "csv", "raw"]),
+        (
+            &["get", "DB_PORT"],
+            &["text", "json", "shell", "csv", "raw"],
+        ),
+        (&["decrypt"], &["text", "json", "shell", "csv", "raw"]),
+        (&["keypair"], &["json", "shell"]),
+        (&["diff", "DB_PORT"], &["text", "csv"]),
+    ];
+    for (command, formats) in cases {
+        let with_format = |format| [command, &["--format", format]].concat();
+        for format in formats {
+            assert!(!sb.ok(&with_format(format)).is_empty());
+        }
+        for format in ["yaml", "JSON", ""] {
+            let output = sb.run(&with_format(format));
+            let err = stderr(&output);
+            assert_eq!(output.status.code(), Some(2), "{command:?} {format}: {err}");
+            assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+            assert!(err.contains(&formats.join(", ")), "{command:?}: {err}");
+        }
+    }
+    assert_eq!(sb.read(".env"), encrypted);
+}
+
+/// python-dotenvx runs `dotenvx get -pp [-f FILE] [--overload]` and parses the output as JSON.
+#[test]
+fn get_pretty_print_is_json() {
+    let sb = Sandbox::new();
+    sb.write(".env", "API_TOKEN=secret1\nDB_PORT=5432\n");
+    sb.ok(&["encrypt"]);
+    let json = sb.ok(&["get", "--format", "json"]);
+    assert_eq!(parse_json(&json)["API_TOKEN"], "secret1");
+    for args in [
+        &["get", "-pp"][..],
+        &["get", "--pretty-print"],
+        &["get", "-pp", "-f", ".env", "--overload"],
+        &["get", "-pp", "--all", "--override"],
+    ] {
+        assert_eq!(sb.ok(args), json, "{args:?}");
+    }
+    assert_eq!(
+        parse_json(&sb.ok(&["get", "DB_PORT", "-pp"]))["DB_PORT"],
+        "5432"
+    );
+    // an explicit format wins, and without the flag the default is still text
+    let raw = sb.ok(&["get", "DB_PORT", "-pp", "--format", "raw"]);
+    assert_eq!(raw.trim(), "5432");
+    assert_eq!(sb.ok(&["get", "DB_PORT"]).trim(), r#"DB_PORT="5432""#);
+    // the file wins over the environment with and without `--override`
+    for args in [&["get", "DB_PORT"][..], &["get", "DB_PORT", "--override"]] {
+        let output = sb.command(args).env("DB_PORT", "1").output().unwrap();
+        assert_eq!(stdout(&output).trim(), r#"DB_PORT="5432""#, "{args:?}");
+    }
+}
+
 // ---------------------------------------------------------------- global profiles
 
 #[test]
