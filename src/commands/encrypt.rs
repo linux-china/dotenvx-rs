@@ -4,17 +4,14 @@ use crate::commands::{
     KeyPatterns, compile_key_patterns, construct_env_file_header, content_has_public_key_for_file,
     entry_line_count, get_env_file_arg, get_or_create_public_key_for_file,
     get_private_key_for_file, get_public_key_name_for_file, is_encrypted_value_text, is_plain_key,
-    is_properties_file, is_public_key_name, is_sensitive_key, line_ending_of, split_assignment,
-    split_lines, unquote_properties_value, update_env_file, with_line_ending,
+    is_properties_file, is_public_key_name, is_sensitive_key, line_ending_of, read_properties_file,
+    split_assignment, split_lines, unquote_properties_value, update_env_file, with_line_ending,
     write_public_key_to_file,
 };
 use clap::ArgMatches;
 use colored_json::Paint;
-use java_properties::PropertiesIter;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::fs::File;
-use std::io::BufReader;
 
 /// Get or create the public key of the env file, exit with 1 instead of panicking on failure,
 /// e.g. when the new private key can't be saved to a broken `.env.keys` (review §2.9).
@@ -274,34 +271,16 @@ pub fn encrypt_env_entries(
     // in file order, duplicated keys included (review #15)
     let mut entries: Vec<(String, String)> = Vec::new();
     if is_properties_file(env_file) {
-        let f = File::open(env_file)?;
-        let reader = BufReader::new(f);
-        // `read_into` takes no fallible callback: keep the first encryption error (e.g. an invalid
-        // `dotenv.public.key`) and return it after the loop instead of panicking (review §2.1)
-        let mut encrypt_error: Option<Box<dyn std::error::Error>> = None;
-        PropertiesIter::new(reader).read_into(|key, value| {
-            if encrypt_error.is_some() {
-                return;
-            }
+        for (key, value) in read_properties_file(env_file)? {
             // strip the surrounding quotes like the read side (`read_dotenv_file`), otherwise
             // `db.password="secret"` would be encrypted as `"secret"` (review §2.3)
             let value = unquote_properties_value(value);
-            if !value.starts_with("encrypted:") {
-                // same (case-insensitive) rule as `set`, `sync` and `doctor`, see review #24
-                if is_sensitive_key(&key) {
-                    match encrypt_env_item(public_key, &value) {
-                        Ok(encrypted_text) => entries.push((key, encrypted_text)),
-                        Err(e) => encrypt_error = Some(e),
-                    }
-                } else {
-                    entries.push((key, value));
-                }
+            // same (case-insensitive) rule as `set`, `sync` and `doctor`, see review #24
+            if !value.starts_with("encrypted:") && is_sensitive_key(&key) {
+                entries.push((key, encrypt_env_item(public_key, &value)?));
             } else {
                 entries.push((key, value));
             }
-        })?;
-        if let Some(e) = encrypt_error {
-            return Err(e);
         }
     } else {
         for entry in dotenvx_rs::raw_env::from_path_iter(env_file)?.entries() {

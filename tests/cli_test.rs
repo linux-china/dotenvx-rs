@@ -2209,6 +2209,72 @@ fn set_on_properties_file_keeps_key_case() {
     );
 }
 
+/// `.properties` files are read as UTF-8, and non-ASCII values are written as `\uXXXX`: they used to
+/// be decoded as Windows-1252, so `encrypt` + `decrypt` replaced `密码` with `å¯†ç `.
+#[test]
+fn properties_file_keeps_non_ascii_values() {
+    let sb = Sandbox::new();
+    let file = "application.properties";
+    for (written, value, escaped) in [
+        ("密码123", "密码123", r"\u5bc6\u7801123"),
+        (r"\u5bc6\u7801123", "密码123", r"\u5bc6\u7801123"),
+        ("café😀", "café😀", r"caf\u00e9\ud83d\ude00"),
+        (r"caf\u00E9\uD83D\uDE00", "café😀", r"caf\u00e9\ud83d\ude00"),
+    ] {
+        let expected = format!(r#"db.password="{value}""#);
+        let get = || sb.ok(&["get", "-f", file, "db.password"]);
+        sb.write(file, &format!("# 注释\ndb.password={written}\n"));
+        assert_eq!(get().trim(), expected, "{written}");
+
+        // twice: the output of `decrypt` must be read back as the same value
+        for _ in 0..2 {
+            sb.ok(&["encrypt", "-f", file]);
+            let content = sb.read(file);
+            assert!(content.contains("\ndb.password=encrypted:"), "{content}");
+            assert!(content.contains("# 注释\n"), "{content}");
+            assert_eq!(get().trim(), expected, "{written}");
+            let json = sb.ok(&["decrypt", "-f", file, "--format", "json"]);
+            assert_eq!(parse_json(&json)["db.password"], value);
+
+            sb.ok(&["decrypt", "-f", file]);
+            let content = sb.read(file);
+            assert_eq!(raw_value(&content, "db.password").unwrap(), escaped);
+            assert_eq!(get().trim(), expected, "{written}");
+        }
+    }
+}
+
+#[test]
+fn set_rotate_and_sync_keep_non_ascii_properties_values() {
+    let sb = Sandbox::new();
+    let file = "application.properties";
+    let get = |file: &str, key: &str| sb.ok(&["get", "-f", file, key]).trim().to_string();
+    sb.write(".env.keys", "");
+    sb.ok(&["set", "-f", file, "--plain", "app.title", "标题😀"]);
+    assert_eq!(
+        raw_value(&sb.read(file), "app.title").unwrap(),
+        r"\u6807\u9898\ud83d\ude00"
+    );
+    sb.ok(&["set", "-f", file, "db.password", "密码"]);
+    // a non-ASCII key is matched too: its value used to be left in plain text by `encrypt`
+    let content = sb.read(file) + "数据库.password=secret\n";
+    sb.write(file, &content);
+    sb.ok(&["encrypt", "-f", file]);
+    assert!(!sb.read(file).contains("secret"), "{}", sb.read(file));
+
+    sb.ok(&["rotate", "-f", file]);
+    assert_eq!(get(file, "app.title"), r#"app.title="标题😀""#);
+    assert_eq!(get(file, "db.password"), r#"db.password="密码""#);
+    assert_eq!(get(file, "数据库.password"), r#"数据库.password="secret""#);
+
+    let target = "application-prod.properties";
+    sb.write(target, "server.port=8080\n");
+    sb.ok(&["encrypt", "-f", target]);
+    sb.ok(&["sync", file, target]);
+    assert_eq!(get(target, "app.title"), r#"app.title="标题😀""#);
+    assert_eq!(get(target, "db.password"), r#"db.password="密码""#);
+}
+
 // ---------------------------------------------------------------- misc
 
 #[test]

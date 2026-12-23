@@ -297,6 +297,9 @@ mod tests {
         assert_eq!(properties_escape("encrypted:abc$="), "encrypted:abc$=");
         assert_eq!(properties_escape(r"a\b"), r"a\\b");
         assert_eq!(properties_escape("  a b\nc"), r"\ \ a b\nc");
+        // non-ASCII characters: `\uXXXX`, a surrogate pair outside the BMP
+        assert_eq!(properties_escape("密码1é"), r"\u5bc6\u78011\u00e9");
+        assert_eq!(properties_escape("k😀"), r"k\ud83d\ude00");
     }
 
     #[test]

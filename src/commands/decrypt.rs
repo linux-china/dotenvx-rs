@@ -5,16 +5,15 @@ use crate::commands::{
     compile_key_patterns, dotenv_value_text, ending_of, entry_line_count, get_env_file_arg,
     get_private_key, get_private_key_for_file, get_private_key_for_public_key,
     get_public_key_from_text_file, is_encrypted_value_text, is_properties_file, is_public_key_name,
-    is_remote_env_file, path_file_name, properties_escape, public_key_names_for_file,
-    read_content_from_dotenv_url, resign_env_file_if_signed, split_assignment, split_lines,
-    std_output, unquote_properties_value,
+    is_remote_env_file, parse_properties, path_file_name, properties_escape,
+    public_key_names_for_file, read_content_from_dotenv_url, resign_env_file_if_signed,
+    split_assignment, split_lines, std_output, unquote_properties_value,
 };
 use clap::ArgMatches;
 use colored::Colorize;
 use dotenvx_rs::common::get_profile_name_from_file;
 use dotenvx_rs::raw_env::raw_value_of_plaintext;
 use indexmap::IndexMap;
-use java_properties::PropertiesIter;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Cursor;
@@ -355,9 +354,9 @@ fn parse_env_content_ordered(
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     let mut entries: Vec<(String, String)> = Vec::new();
     if is_properties {
-        PropertiesIter::new(Cursor::new(content.as_bytes())).read_into(|key, value| {
+        for (key, value) in parse_properties(content)? {
             entries.push((key, unquote_properties_value(value)));
-        })?;
+        }
     } else {
         for item in dotenvx_rs::raw_env::from_read_iter(Cursor::new(content.as_bytes())) {
             entries.push(item?);

@@ -7,7 +7,6 @@ use crate::commands::{
 use anyhow::anyhow;
 use chrono::{DateTime, Local};
 use dotenvx_rs::common::get_profile_name_from_file;
-use java_properties::PropertiesIter;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -432,9 +431,9 @@ pub fn read_env_entries(
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     if is_properties_file(name) {
         let mut entries: HashMap<String, String> = HashMap::new();
-        PropertiesIter::new(Cursor::new(content.as_bytes())).read_into(|key, value| {
+        for (key, value) in crate::commands::parse_properties(content)? {
             entries.insert(key, crate::commands::unquote_properties_value(value));
-        })?;
+        }
         Ok(entries)
     } else {
         read_dotenv_entries(content)

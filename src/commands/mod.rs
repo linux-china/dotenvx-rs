@@ -11,11 +11,12 @@ use dotenvx_rs::common::{
     trim_private_key,
 };
 use indexmap::IndexMap;
-use java_properties::PropertiesIter;
+use java_properties::{PropertiesError, PropertiesIter};
+use regex::{Captures, Regex};
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::{env, fs, io};
 use walkdir::DirEntry;
 
@@ -340,17 +341,54 @@ pub fn unquote_properties_value(value: String) -> String {
     }
 }
 
+/// The entries of a `.properties` content in file order, a duplicated key occurs once per
+/// assignment. Every reader of `.properties` must use it: `PropertiesIter::new` decodes the text
+/// as Windows-1252, which garbles the non-ASCII characters of the UTF-8 content.
+pub fn parse_properties(content: &str) -> Result<Vec<(String, String)>, PropertiesError> {
+    let content = decode_surrogate_pairs(content);
+    let mut entries = Vec::new();
+    PropertiesIter::new_with_encoding(content.as_bytes(), encoding_rs::UTF_8)
+        .read_into(|key, value| entries.push((key, value)))?;
+    Ok(entries)
+}
+
+/// [`parse_properties`] of a local file: UTF-8, or ISO-8859-1 (the encoding of the Java
+/// specification) if the file is not valid UTF-8.
+pub fn read_properties_file<P: AsRef<Path>>(
+    path: P,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let content = String::from_utf8(fs::read(path)?)
+        .unwrap_or_else(|e| e.as_bytes().iter().map(|&b| char::from(b)).collect());
+    Ok(parse_properties(&content)?)
+}
+
+/// Replace the `\uD83D\uDE00` surrogate pairs, the only way to escape a character outside the BMP
+/// in a `.properties` file, with the character itself: `java_properties` rejects them.
+fn decode_surrogate_pairs(content: &str) -> Cow<'_, str> {
+    // the second alternative consumes any other escape, so that the `\\` of `\\ud83d` (an escaped
+    // backslash followed by plain text) is not taken for the start of a `\u` escape
+    static ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\\(?:u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})|.)")
+            .expect("valid regex")
+    });
+    ESCAPE.replace_all(content, |caps: &Captures| {
+        let unit = |i| u16::from_str_radix(caps.get(i)?.as_str(), 16).ok();
+        match (unit(1), unit(2)) {
+            (Some(high), Some(low)) => String::from_utf16_lossy(&[high, low]),
+            _ => caps[0].to_string(),
+        }
+    })
+}
+
 pub fn read_dotenv_file<P: AsRef<Path>>(
     path: P,
 ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let mut entries: HashMap<String, String> = HashMap::new();
     let file_name = file_name_of(path.as_ref())?;
     if is_properties_file(file_name) {
-        let f = File::open(path)?;
-        let reader = BufReader::new(f);
-        PropertiesIter::new(reader).read_into(|key, value| {
+        for (key, value) in read_properties_file(path)? {
             entries.insert(key, unquote_properties_value(value));
-        })?;
+        }
     } else {
         let source = path.as_ref().display().to_string();
         collect_raw_entries(
@@ -841,17 +879,14 @@ pub fn create_env_file<P: AsRef<Path>>(
     let header_text = if is_properties_file(file_name) && env_file.as_ref().exists() {
         let mut app_name: Option<String> = name.clone();
         let mut app_group: Option<String> = group.clone();
-        let f = File::open(&env_file).or_exit(format!("failed to open {display}"));
-        let reader = BufReader::new(f);
-        PropertiesIter::new(reader)
-            .read_into(|key, value| {
-                if key == "spring.application.name" {
-                    app_name = Some(value);
-                } else if key == "spring.application.group" {
-                    app_group = Some(value);
-                }
-            })
-            .or_exit(format!("failed to read {display}"));
+        let entries = read_properties_file(&env_file).or_exit(format!("failed to read {display}"));
+        for (key, value) in entries {
+            if key == "spring.application.name" {
+                app_name = Some(value);
+            } else if key == "spring.application.group" {
+                app_group = Some(value);
+            }
+        }
         construct_env_file_header(&env_pub_key_name, public_key, &app_group, &app_name)
     } else {
         construct_env_file_header(&env_pub_key_name, public_key, group, name)
@@ -1196,7 +1231,9 @@ pub fn replace_key_entries_with(
 
 /// Escape a value for a `.properties` file so that `java.util.Properties` (and Spring) read back `value`.
 ///
-/// Escapes `\`, newlines, tabs and leading spaces; no quotes are added.
+/// Escapes `\`, newlines, tabs, leading spaces and non-ASCII characters; no quotes are added.
+/// Non-ASCII characters are written as `\uXXXX` (a surrogate pair outside the BMP), so the value is
+/// the same whether the file is read as ISO-8859-1 (the Java default) or as UTF-8.
 pub fn properties_escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     let mut leading = true;
@@ -1208,7 +1245,11 @@ pub fn properties_escape(value: &str) -> String {
             '\t' => escaped.push_str(r"\t"),
             '\x0c' => escaped.push_str(r"\f"),
             ' ' if leading => escaped.push_str(r"\ "),
-            _ => escaped.push(c),
+            _ if c.is_ascii() => escaped.push(c),
+            _ => c
+                .encode_utf16(&mut [0; 2])
+                .iter()
+                .for_each(|unit| escaped.push_str(&format!("\\u{unit:04x}"))),
         }
         if c != ' ' {
             leading = false;
@@ -2007,6 +2048,39 @@ mod tests {
         assert_eq!(entries.get("b").map(String::as_str), Some("ok"));
         assert_eq!(entries.get("c").map(String::as_str), Some("quoted"));
         assert_eq!(entries.get("d").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn test_parse_properties_non_ascii() {
+        let parse = |content: &str| parse_properties(content).unwrap();
+        let entry = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
+        assert_eq!(parse("a=密码é😀"), entry("a", "密码é😀"));
+        assert_eq!(parse("数据库: v"), entry("数据库", "v"));
+        assert_eq!(parse(r"a=\u5bc6\u7801"), entry("a", "密码"));
+        assert_eq!(parse(r"a=x\uD83D\uDE00y"), entry("a", "x😀y"));
+        // an escaped backslash followed by plain text is no `\u` escape
+        assert_eq!(parse(r"a=\\ud83d\\ude00"), entry("a", r"\ud83d\ude00"));
+        // a surrogate without its other half is still an error
+        assert!(parse_properties(r"a=\ud83d").is_err());
+        // characters split at the boundaries of the parser's read buffer
+        for padding in 0..8 {
+            let value = "x".repeat(padding) + &"密é😀".repeat(100);
+            assert_eq!(parse(&format!("a={value}")), entry("a", &value));
+            let escaped = properties_escape(&value);
+            assert!(escaped.is_ascii());
+            assert_eq!(parse(&format!("a={escaped}")), entry("a", &value));
+        }
+    }
+
+    #[test]
+    fn test_read_properties_file_encodings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("application.properties");
+        for content in ["a=café".as_bytes(), b"a=caf\xe9"] {
+            fs::write(&file, content).unwrap();
+            let entries = read_dotenv_file(&file).unwrap();
+            assert_eq!(entries.get("a").map(String::as_str), Some("café"));
+        }
     }
 
     #[test]
